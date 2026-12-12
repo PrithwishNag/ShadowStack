@@ -304,7 +304,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 .dr-palette { position: relative; }
 .dr-palette button.on { border-color: var(--accent); }
 .dr-pal-more { display: grid; place-content: center; width: 26px; height: 26px; border-radius: 7px; background: var(--panel-2); color: var(--muted); font-size: 11px; letter-spacing: 1px; }
-.dr-more { position: fixed; z-index: 60; width: 280px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px; box-shadow: 0 10px 30px var(--shadow); }
+.dr-more { position: fixed; z-index: 60; width: min(600px, calc(100vw - 120px)); max-height: calc(100vh - 80px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px; box-shadow: 0 10px 30px var(--shadow); }
 .dr-more .dr-menu-heading { padding-left: 8px; }
 .dr-more-item { display: flex; width: 100%; gap: 8px; align-items: center; text-align: left; background: transparent; color: var(--text); font-weight: 500; padding: 6px 8px; border-radius: 6px; font-size: 13px; }
 .dr-palette .dr-more-item { flex-direction: row; align-items: center; justify-content: flex-start; gap: 10px; border: 0; background: transparent; padding: 7px 8px; font-size: 13px; }
@@ -312,6 +312,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 button.dr-more-item:hover, .dr-palette button.dr-more-item:hover { background: var(--panel-2); }
 .dr-more-item .dr-muted { display: block; font-weight: 400; font-size: 11.5px; }
 .dr-more-item.soon { color: var(--muted); font-weight: 400; padding: 4px 8px; }
+.dr-more-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; }
+.dr-more-soon { color: var(--muted); font-size: 12px; padding: 2px 8px 6px; line-height: 1.5; }
+@media (max-width: 820px) { .dr-more-groups { grid-template-columns: 1fr; } }
 
 /* EventBridge rules */
 .dr-rule { margin: 8px 0; }
@@ -395,3 +398,17 @@ label.dr-check input { width: auto; margin: 0; accent-color: var(--accent); }
 .dr-desc-edit textarea { font-size: 13.5px; line-height: 1.45; resize: vertical; }
 .dr-desc-actions { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .dr-desc-actions .dr-muted { flex: 1; font-size: 11.5px; }
+
+/* Inspector: more services */
+.dr-sdk { margin: 6px 0; font-size: 12px; color: var(--muted); }
+.dr-sdk summary { cursor: pointer; color: var(--text); font-weight: 500; }
+.dr-sdk ul { margin: 6px 0; padding-left: 16px; line-height: 1.7; }
+.dr-steps { margin: 4px 0 8px; padding-left: 22px; }
+.dr-steps li { display: list-item; }
+.dr-steps li > * { vertical-align: middle; }
+.dr-steps li { padding: 2px 0; }
+.dr-steps .dr-grow { display: inline-block; min-width: 60%; }
+.dr-steps button { margin-left: 4px; padding: 1px 7px; }
+.dr-kv { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; margin-bottom: 6px; align-items: center; }
+.dr-keys { font-family: var(--mono, ui-monospace, monospace); font-size: 12px; word-break: break-all; }
+.dr-alarm-on { color: var(--err, #e5484d); font-weight: 600; }

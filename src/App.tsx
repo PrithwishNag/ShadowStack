@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Background, BackgroundVariant, Controls, MarkerType, MiniMap, ReactFlow, useReactFlow, type Connection, type EdgeChangeset, type NodeChangeset } from "@xyflow/react";
 import {
-  KIND_LABEL,
+  connectionLabel,
   NO_CHAOS,
   SERVICE_META,
   CORE_TYPES,
+  MORE_GROUPS,
+  SERVICE_BLURB,
   connectionKind,
   defaultConfig,
   validate,
@@ -61,7 +63,7 @@ const THEME_COLORS: Record<Theme, { grid: string; edge: string; used: string; ho
   },
 };
 /** Not simulated yet: listed under "More" so people can see what's planned. */
-const COMING_SOON = ["Step Functions", "Kinesis Data Streams", "DynamoDB Streams", "SES", "ECS / Fargate", "Cognito", "CloudWatch alarms", "ElastiCache"];
+const COMING_SOON = ["Route 53", "CloudFront", "VPC and subnets", "AppSync", "MSK (Kafka)", "OpenSearch", "Glue and Athena"];
 const nodeTypes = { service: ServiceNodeView };
 const edgeTypes = { flow: FlowEdgeView };
 const HOT_MS = 260;
@@ -83,6 +85,18 @@ const NEW_NAME: Record<ServiceType, string> = {
   s3: "bucket",
   dynamodb: "table",
   eventbridge: "bus",
+  alb: "lb",
+  ec2: "server",
+  ecs: "service",
+  stepfunctions: "workflow",
+  kinesis: "stream",
+  firehose: "delivery",
+  ses: "email",
+  rds: "db",
+  elasticache: "cache",
+  secrets: "secrets",
+  cloudwatch: "alarm",
+  cognito: "users",
 };
 
 function fromTemplate(t: Template): Shared {
@@ -243,7 +257,7 @@ export default function App() {
         type: "flow",
         selected: e.id === selectedEdgeId,
         data: {
-          label: kind ? KIND_LABEL[kind] : "invalid",
+          label: kind && s && t ? connectionLabel(s.type, t.type) : "invalid",
           count: ev?.count ?? 0,
           hot,
         },
@@ -915,26 +929,31 @@ export default function App() {
           </button>
           {moreOpen ? (
             <div className="dr-more" style={morePos()} onMouseLeave={() => setMoreOpen(false)}>
-              <div className="dr-menu-heading">Simulated</div>
-              <button
-                className="dr-more-item"
-                onClick={() => {
-                  addNode("eventbridge");
-                  setMoreOpen(false);
-                }}
-              >
-                <ServiceIcon type="eventbridge" size={22} />
-                <span className="dr-grow">
-                  <b>EventBridge</b>
-                  <span className="dr-muted">Event bus with rules and event patterns</span>
-                </span>
-              </button>
+              <div className="dr-more-groups">
+                {MORE_GROUPS.map((g) => (
+                  <div key={g.title} className="dr-more-group">
+                    <div className="dr-menu-heading">{g.title}</div>
+                    {g.types.map((t) => (
+                      <button
+                        key={t}
+                        className="dr-more-item"
+                        onClick={() => {
+                          addNode(t);
+                          setMoreOpen(false);
+                        }}
+                      >
+                        <ServiceIcon type={t} size={22} />
+                        <span className="dr-grow">
+                          <b>{SERVICE_META[t].label}</b>
+                          <span className="dr-muted">{SERVICE_BLURB[t]}</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ))}
+              </div>
               <div className="dr-menu-heading">Not simulated yet</div>
-              {COMING_SOON.map((n) => (
-                <div key={n} className="dr-more-item soon">
-                  {n}
-                </div>
-              ))}
+              <div className="dr-more-soon">{COMING_SOON.join(" · ")}</div>
             </div>
           ) : null}
         </aside>
@@ -1027,6 +1046,10 @@ export default function App() {
               targets={arch.edges
                 .filter((e) => e.source === selected.id)
                 .map((e) => arch.nodes.find((n) => n.id === e.target)!)
+                .filter(Boolean)}
+              sources={arch.edges
+                .filter((e) => e.target === selected.id)
+                .map((e) => arch.nodes.find((n) => n.id === e.source)!)
                 .filter(Boolean)}
             />
           ) : activeTab === "drills" && editing ? (
@@ -1126,11 +1149,22 @@ export default function App() {
                   <label>Object key</label>
                   <input value={injection.key ?? "uploads/{{i}}.json"} onChange={(e) => setInjection((i) => ({ ...i, key: e.target.value }))} />
                 </>
+              ) : target?.type === "kinesis" ? (
+                <>
+                  <label>Partition key</label>
+                  <input value={injection.key ?? "{{i}}"} onChange={(e) => setInjection((i) => ({ ...i, key: e.target.value }))} />
+                </>
               ) : null}
-              <label>{target?.type === "apigw" ? "Request body" : target?.type === "s3" ? "Object body" : "Message"}</label>
+              <label>{target?.type === "apigw" || target?.type === "alb" ? "Request body" : target?.type === "s3" ? "Object body" : target?.type === "stepfunctions" ? "Execution input" : target?.type === "kinesis" || target?.type === "firehose" ? "Record" : "Message"}</label>
               <textarea className="dr-code" rows={4} spellCheck={false} value={injection.payload} onChange={(e) => setInjection((i) => ({ ...i, payload: e.target.value }))} />
               <p className="dr-hint">
                 <code>{"{{i}}"}</code> is the message number, <code>{"{{uuid}}"}</code> a random id.
+                {target && arch.edges.some((e) => e.target === target.id && arch.nodes.find((n) => n.id === e.source)?.type === "cognito") ? (
+                  <>
+                    {" "}
+                    Signed in? Put a user&apos;s <code>token</code> in the body.
+                  </>
+                ) : null}
               </p>
               <div className="dr-grid2">
                 <div>
@@ -1245,7 +1279,7 @@ export default function App() {
                           {cost.unbounded ? "∞" : usd(cost.monthly(perDay))}
                           <span>/ month</span>
                         </div>
-                        <div className="dr-muted">{cost.unbounded ? "no upper bound" : `${usd(cost.perMillionInputs)} per million inputs`}</div>
+                        <div className="dr-muted">{cost.unbounded ? "no upper bound" : `${usd(cost.perMillionInputs)} per million inputs${cost.fixedMonthly ? ` + ${usd(cost.fixedMonthly)} always-on` : ""}`}</div>
                       </div>
                       <div>
                         <label>Inputs per day</label>
@@ -1268,11 +1302,11 @@ export default function App() {
                         <span className="dr-cost-bar">
                           <i
                             style={{
-                              width: `${cost.run ? (l.run / cost.run) * 100 : 0}%`,
+                              width: `${cost.monthly(perDay) ? (cost.lineMonthly(l, perDay) / cost.monthly(perDay)) * 100 : 0}%`,
                             }}
                           />
                         </span>
-                        <b>{cost.unbounded ? "—" : usd(cost.monthly(perDay) * (cost.run ? l.run / cost.run : 0))}</b>
+                        <b>{cost.unbounded && !l.fixedMonthly ? "—" : usd(cost.lineMonthly(l, perDay))}</b>
                       </div>
                     ))}
                     <p className="dr-hint">

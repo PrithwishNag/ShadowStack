@@ -14,9 +14,17 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import {
+  ALARM_METRICS,
+  DEFAULT_ALARM,
+  DEFAULT_FIREHOSE,
+  DEFAULT_KINESIS,
   DEFAULT_LAMBDA,
+  DEFAULT_RDS,
+  DEFAULT_SERVER,
+  DEFAULT_SFN,
+  isCompute,
   DEFAULT_SQS,
-  KIND_LABEL,
+  connectionLabel,
   NO_CHAOS,
   SERVICE_META,
   SERVICE_TYPES,
@@ -98,12 +106,19 @@ function describe(s: WorkspaceState) {
       ...(n.config.dynamodb ? { dynamodb: n.config.dynamodb } : {}),
       ...(n.config.lambda ? { lambda: n.config.lambda } : {}),
       ...(n.config.eventbridge ? { rules: Object.fromEntries(Object.entries(n.config.eventbridge.rules).map(([id, p]) => [byId.get(id)?.name ?? id, p || "{} (all events)"])) } : {}),
+      ...(n.config.stepfunctions ? { stepfunctions: { ...n.config.stepfunctions, order: n.config.stepfunctions.order.map((id) => byId.get(id)?.name ?? id) } } : {}),
+      ...(n.config.kinesis ? { kinesis: n.config.kinesis } : {}),
+      ...(n.config.firehose ? { firehose: n.config.firehose } : {}),
+      ...(n.config.rds ? { rds: n.config.rds } : {}),
+      ...(n.config.secrets ? { secrets: Object.keys(n.config.secrets.secrets) } : {}),
+      ...(n.config.alarm ? { alarm: n.config.alarm } : {}),
+      ...(n.config.cognito ? { cognito: n.config.cognito } : {}),
     })),
     connections: s.arch.edges.map((e) => {
       const a = byId.get(e.source);
       const b = byId.get(e.target);
       const kind = a && b ? connectionKind(a.type, b.type) : undefined;
-      return `${a?.name ?? e.source} → ${b?.name ?? e.target} (${kind ? KIND_LABEL[kind] : "invalid"})`;
+      return `${a?.name ?? e.source} → ${b?.name ?? e.target} (${kind && a && b ? connectionLabel(a.type, b.type) : "invalid"})`;
     }),
     testInput: { ...s.injection, target: byId.get(s.injection.nodeId)?.name ?? "(not set)" },
     chaos: s.chaos,
@@ -130,38 +145,53 @@ function mutate(change: string, fn: (s: WorkspaceState) => void) {
 
 // ---- server ------------------------------------------------------------------------
 
-const GUIDE = `ShadowStack simulates a small AWS serverless architecture in the user's browser and animates data flowing through it.
+const GUIDE = `ShadowStack simulates a small AWS architecture in the user's browser and animates data flowing through it.
 
 Services: ${SERVICE_TYPES.map((t) => `${t} (${SERVICE_META[t].label})`).join(", ")}.
 
+Compute that runs your code: lambda (scales per request up to "concurrency"), ec2 and ecs (fixed capacity: instances × concurrency workers; when all are busy, requests wait in a backlog of up to 5× capacity, then get 503; billed per hour). All three take the same "lambda" config (code, timeoutSec, concurrency, durationMs; plus instances for ec2/ecs).
+
 Connections (from → to: meaning):
-- apigw → lambda: synchronous proxy integration; the handler returns { statusCode, body }.
-- apigw → sqs / sns: the API puts the request body on the queue/topic and returns 200.
-- sqs → lambda: event source mapping (batchSize, visibilityTimeoutSec, maxReceiveCount). Only one Lambda per queue.
+- apigw → lambda / ec2 / ecs: synchronous proxy integration; the handler returns { statusCode, body }. 429 when a Lambda is at its concurrency limit.
+- apigw → sqs / sns / eventbridge / stepfunctions / kinesis: the API hands the request body over and returns 200 with an id.
+- alb → lambda / ec2 / ecs: a load balancer target; requests go round-robin across targets. 502 if the handler throws, 504 on timeout, 503 when overloaded.
+- cognito → apigw / alb: requires sign-in. The request body must contain "token" matching a user in the pool (cognito: { users: [{ username, token }] }); otherwise 401 and the backend never runs. Handlers see event.requestContext.authorizer.claims.username.
+- sqs → lambda / ec2 / ecs: queue consumer (batchSize, visibilityTimeoutSec, maxReceiveCount, fifo). Only one consumer per queue. FIFO queues (sqs.fifo: true): ordered per message group ("groupId" field in the body, or ctx.sqs.send(body, { groupId })), no duplicate deliveries, and the same body (or dedupId) within 5 minutes is dropped; a failing message blocks the rest of its group.
 - sqs → sqs: dead-letter queue (redrive after maxReceiveCount receives). At most one DLQ per queue.
 - sns → sqs / lambda: subscription (fan-out; each subscriber gets a copy).
 - s3 → lambda: event notification on every object write.
-- eventbridge → lambda / sqs / sns: a rule. Its event pattern is set per target with update_service { eventbridge: { rules: { "<target name>": "<pattern JSON>" } } }; an empty pattern matches every event. Supported pattern features: exact values in arrays, nested objects, prefix, suffix, anything-but, numeric, exists, equals-ignore-case.
-- apigw → eventbridge: the API puts the request body on the bus.
-- lambda → s3 / dynamodb / sqs / sns / eventbridge: grants access. A handler can only call services it's connected to (AccessDenied otherwise).
+- eventbridge → lambda / sqs / sns / stepfunctions / kinesis / firehose: a rule. Its event pattern is set per target with update_service { eventbridge: { rules: { "<target name>": "<pattern JSON>" } } }; an empty pattern matches every event. Supported pattern features: exact values in arrays, nested objects, prefix, suffix, anything-but, numeric, exists, equals-ignore-case.
+- stepfunctions → lambda: a step. Steps run one after another (stepfunctions: { steps: [names in order], retries }); each step's return value is the next step's input. A failing step retries with backoff 1 s, 2 s, 4 s…; then the execution fails.
+- kinesis → lambda: stream consumer (kinesis: { shards, batchSize, maxRetries }). Records go to a shard by partition key and are processed in order, one batch per shard at a time. A failing batch is retried and blocks its shard; after maxRetries it is skipped (lost).
+- dynamodb → lambda: DynamoDB stream. The Lambda gets INSERT / MODIFY records for every write (same blocking and retry behaviour as Kinesis, 3 retries).
+- firehose → s3: delivery. Records buffer until firehose.bufferRecords or bufferSeconds, then land as one newline-separated file under firehose.prefix.
+- <service> → cloudwatch: the alarm watches that service (exactly one). alarm: { metric, threshold } with metric errors (lambda/ec2/ecs), throttles (lambda), 5xx (apigw/alb), messages (sqs, e.g. a DLQ), failed_executions (stepfunctions), lost (lambda/kinesis/dynamodb).
+- cloudwatch → sns: alarm action; the topic gets { AlarmName, NewStateValue: "ALARM", NewStateReason } when the alarm fires.
+- lambda / ec2 / ecs → s3 / dynamodb / sqs / sns / eventbridge / stepfunctions / kinesis / firehose / ses / rds / elasticache / secrets: grants access. A handler can only call services it's connected to (AccessDenied otherwise).
 
-Lambda handlers are JavaScript ES modules: export async function handler(event, ctx) { ... }
+Handlers are JavaScript ES modules: export async function handler(event, ctx) { ... }
 ctx API (await every call):
 - ctx.s3.put(key, body, { bucket? }) / ctx.s3.get(key, { bucket? }) → string body, throws NoSuchKey
 - ctx.dynamo.put(item, { table?, ifNotExists? }) (item must include the table's partition key; ifNotExists throws ConditionalCheckFailedException if the key exists) / ctx.dynamo.get(key, { table? }) → item or null
-- ctx.sqs.send(body, { queue? }) / ctx.sns.publish(message, { topic? }) / ctx.events.put({ source, "detail-type", detail }, { bus? })
+- ctx.sqs.send(body, { queue?, groupId?, dedupId? }) / ctx.sns.publish(message, { topic? }) / ctx.events.put({ source, "detail-type", detail }, { bus? })
+- ctx.sfn.start(input, { stateMachine? }) → { executionArn }
+- ctx.kinesis.put(data, { partitionKey, stream? }) → { SequenceNumber, ShardId } / ctx.firehose.put(record, { stream? })
+- ctx.ses.send({ to, subject, body }, { identity? })
+- ctx.rds.insert(table, row, { db? }) (row.id is the primary key; a duplicate id throws) / ctx.rds.update(table, id, patch) → { rowCount } / ctx.rds.select(table, where?) → rows. Without rds.proxy, each concurrent invocation holds a connection until it ends; more than rds.maxConnections throws "too many clients".
+- ctx.cache.get(key, { cluster? }) → value or null / ctx.cache.set(key, value, { ttlSec?, cluster? }) / ctx.cache.del(key)
+- ctx.secrets.get(name, { store? }) → string, throws ResourceNotFoundException (secrets: { secrets: { name: value } }; use made-up values)
 - ctx.awsRequestId, ctx.functionName. console.log is captured. No network, no require/import of packages.
-Pass the bucket/table/queue/topic name only when the Lambda is connected to more than one of that type.
-Event shapes match AWS: SQS { Records: [{ messageId, body, attributes }] } (return { batchItemFailures: [{ itemIdentifier: messageId }] } for partial failures); SNS { Records: [{ Sns: { Message } }] }; S3 { Records: [{ s3: { bucket: { name }, object: { key } } }] }; API { body, httpMethod, path }.
+Pass the bucket / table / queue / topic / bus / stateMachine / stream / db / cluster / store name only when the handler is connected to more than one of that type.
+Event shapes match AWS: SQS { Records: [{ messageId, body, attributes }] } (return { batchItemFailures: [{ itemIdentifier: messageId }] } for partial failures); SNS { Records: [{ Sns: { Message } }] }; S3 { Records: [{ s3: { bucket: { name }, object: { key } } }] }; API and load balancer { body, httpMethod, path, headers, requestContext }; Kinesis { Records: [{ kinesis: { partitionKey, sequenceNumber, data (base64: use atob) } }] }; DynamoDB stream { Records: [{ eventName, dynamodb: { Keys, NewImage, OldImage } }] } (plain JSON images); Step Functions steps get the previous step's output as the event.
 SNS → SQS delivery is raw: the queue message body is the published message. EventBridge targets get the full event envelope { id, source, "detail-type", time, detail } (an SQS target gets it as the message body). Test input sent to a bus can be an envelope ({ source, "detail-type", detail }) or any JSON (used as detail).
 
 Testing:
 - run_tests runs the built-in resilience suite (${SUITE.map((t) => t.title.toLowerCase()).join(", ")}) plus every custom test saved with the diagram.
 - add_test saves a custom test: optional input overrides, chaos, faults and checks. The user sees it at the top of the Test it tab.
-  Faults: { service, kind: ${FAULT_KINDS.join(" | ")}, fromMs?, toMs?, pct?, match?, factor? }. Lambda: error / timeout / slow. S3, DynamoDB, SQS, SNS, EventBridge: unavailable (SDK calls to it throw ServiceUnavailable). match = only when the event or request JSON contains that text.
+  Faults: { service, kind: ${FAULT_KINDS.join(" | ")}, fromMs?, toMs?, pct?, match?, factor? }. Lambda / EC2 / ECS: error, timeout or slow. Services your code calls (S3, DynamoDB, SQS, SNS, EventBridge, Step Functions, Kinesis, Firehose, SES, RDS, ElastiCache, Secrets Manager): unavailable (calls to it throw ServiceUnavailable). No faults on apigw, alb, cognito or cloudwatch. match = only when the event or request JSON contains that text.
   Checks: { metric: ${CHECK_METRICS.join(" | ")}, service?, keyPrefix?, status? ("2xx", "4xx", "5xx", "429"), op: ${CHECK_OPS.join(" ")}, value: number | "inputs" }. By default the run must also settle (mustSettle: false to allow endless retries).
 
-Test input: set_test_input picks the entry service (apigw, sqs, sns, s3 or lambda) and a payload template where {{i}} is the message number and {{uuid}} a random id.
+Test input: set_test_input picks the entry service (${SERVICE_TYPES.filter((t) => SERVICE_META[t].injectable).join(", ")}) and a payload template where {{i}} is the message number and {{uuid}} a random id. key is the S3 object key or the Kinesis partition key.
 Chaos: duplicatePct (at-least-once duplicates), errorPct / timeoutPct (Lambda failures), concurrencyCap, seed (same seed = same run).
 
 Workflow: build or edit the architecture, give it a short description with set_description, set the test input, then call run. Call run_tests to check resilience (duplicates, poison message, flaky and slow dependencies, traffic spike) and fix what fails. The run happens in the user's open ShadowStack tab (connected to the workspace folder) and returns a report: per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items and a cost estimate. Use it to find and fix bugs, then run again.`;
@@ -245,23 +275,65 @@ const lambdaShape = z
     timeoutSec: z.number().min(1).max(900).optional(),
     concurrency: z.number().int().min(1).max(1000).optional().describe("Reserved concurrency"),
     durationMs: z.number().min(1).max(60000).optional().describe("Simulated run time per invocation"),
-    memoryMb: z.number().min(128).max(10240).optional().describe("Only affects the cost estimate"),
+    memoryMb: z.number().min(128).max(10240).optional().describe("Lambda only; affects the cost estimate"),
+    instances: z.number().int().min(1).max(50).optional().describe("EC2 / ECS only: instances or tasks; concurrency is then workers per instance"),
+  })
+  .optional()
+  .describe("Code and settings for a lambda, ec2 or ecs service");
+const sqsShape = z
+  .object({
+    batchSize: z.number().int().min(1).max(10000).optional(),
+    visibilityTimeoutSec: z.number().min(0).max(43200).optional(),
+    maxReceiveCount: z.number().int().min(1).max(1000).optional(),
+    fifo: z.boolean().optional(),
   })
   .optional();
-const sqsShape = z
-  .object({ batchSize: z.number().int().min(1).max(10000).optional(), visibilityTimeoutSec: z.number().min(0).max(43200).optional(), maxReceiveCount: z.number().int().min(1).max(1000).optional() })
-  .optional();
+const moreShapes = {
+  stepfunctions: z.object({ steps: z.array(z.string()).optional().describe("Lambda names in run order (they must be connected)"), retries: z.number().int().min(0).max(6).optional() }).optional(),
+  kinesis: z.object({ shards: z.number().int().min(1).max(16).optional(), batchSize: z.number().int().min(1).max(100).optional(), maxRetries: z.number().int().min(0).max(10).optional() }).optional(),
+  firehose: z.object({ bufferRecords: z.number().int().min(1).max(500).optional(), bufferSeconds: z.number().min(1).max(900).optional(), prefix: z.string().optional() }).optional(),
+  rds: z.object({ maxConnections: z.number().int().min(1).max(5000).optional(), proxy: z.boolean().optional() }).optional(),
+  secrets: z.object({ secrets: z.record(z.string(), z.string()).describe("name → value; use made-up values") }).optional(),
+  alarm: z.object({ metric: z.enum(ALARM_METRICS).optional(), threshold: z.number().int().min(1).max(10000).optional() }).optional(),
+  cognito: z.object({ users: z.array(z.object({ username: z.string().min(1), token: z.string().min(1) })) }).optional(),
+};
+type MoreCfg = { [K in keyof typeof moreShapes]?: z.infer<(typeof moreShapes)[K]> };
 const dynamoShape = z.object({ partitionKey: z.string().min(1) }).optional();
 const busShape = z
   .object({ rules: z.record(z.string(), z.string()).describe('Event pattern JSON per target service name, e.g. { "billing": "{ \\"detail-type\\": [\\"OrderPlaced\\"] }" }. Use "{}" for all events.') })
   .optional();
 
-function applyConfig(n: ServiceNode, cfg: { lambda?: z.infer<typeof lambdaShape>; sqs?: z.infer<typeof sqsShape>; dynamodb?: z.infer<typeof dynamoShape>; eventbridge?: z.infer<typeof busShape> }, arch?: Architecture) {
-  if (cfg.lambda && n.type !== "lambda") throw new Error(`${n.name} is not a Lambda.`);
+function applyConfig(n: ServiceNode, cfg: { lambda?: z.infer<typeof lambdaShape>; sqs?: z.infer<typeof sqsShape>; dynamodb?: z.infer<typeof dynamoShape>; eventbridge?: z.infer<typeof busShape> } & MoreCfg, arch?: Architecture) {
+  if (cfg.lambda && !isCompute(n.type)) throw new Error(`${n.name} doesn't run code (only lambda, ec2 and ecs do).`);
+  const need = (key: keyof MoreCfg, type: ServiceNode["type"]) => {
+    if (cfg[key] && n.type !== type) throw new Error(`${n.name} is not ${SERVICE_META[type].label}; "${key}" settings don't apply.`);
+  };
+  need("stepfunctions", "stepfunctions");
+  need("kinesis", "kinesis");
+  need("firehose", "firehose");
+  need("rds", "rds");
+  need("secrets", "secrets");
+  need("alarm", "cloudwatch");
+  need("cognito", "cognito");
   if (cfg.sqs && n.type !== "sqs") throw new Error(`${n.name} is not an SQS queue.`);
   if (cfg.dynamodb && n.type !== "dynamodb") throw new Error(`${n.name} is not a DynamoDB table.`);
   const strip = <T extends object>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
-  if (cfg.lambda) n.config.lambda = { ...DEFAULT_LAMBDA, ...n.config.lambda, ...strip(cfg.lambda) };
+  if (cfg.lambda) n.config.lambda = { ...(n.type === "lambda" ? DEFAULT_LAMBDA : DEFAULT_SERVER), ...n.config.lambda, ...strip(cfg.lambda) };
+  if (cfg.stepfunctions) {
+    const prev = n.config.stepfunctions ?? DEFAULT_SFN;
+    const order = cfg.stepfunctions.steps?.map((name) => {
+      const step = arch?.nodes.find((x) => x.name === name);
+      if (!step || step.type !== "lambda") throw new Error(`Step "${name}" must be the name of a Lambda.`);
+      return step.id;
+    });
+    n.config.stepfunctions = { ...prev, ...(order ? { order } : {}), ...(cfg.stepfunctions.retries !== undefined ? { retries: cfg.stepfunctions.retries } : {}) };
+  }
+  if (cfg.kinesis) n.config.kinesis = { ...DEFAULT_KINESIS, ...n.config.kinesis, ...strip(cfg.kinesis) };
+  if (cfg.firehose) n.config.firehose = { ...DEFAULT_FIREHOSE, ...n.config.firehose, ...strip(cfg.firehose) };
+  if (cfg.rds) n.config.rds = { ...DEFAULT_RDS, ...n.config.rds, ...strip(cfg.rds) };
+  if (cfg.secrets) n.config.secrets = { secrets: { ...cfg.secrets.secrets } };
+  if (cfg.alarm) n.config.alarm = { ...DEFAULT_ALARM, ...n.config.alarm, ...strip(cfg.alarm) };
+  if (cfg.cognito) n.config.cognito = { users: cfg.cognito.users.map((u) => ({ ...u })) };
   if (cfg.sqs) n.config.sqs = { ...DEFAULT_SQS, ...n.config.sqs, ...strip(cfg.sqs) };
   if (cfg.dynamodb) n.config.dynamodb = { ...cfg.dynamodb };
   if (cfg.eventbridge) {
@@ -282,17 +354,17 @@ server.registerTool(
   "add_service",
   {
     title: "Add a service",
-    description: "Add a service. Names must be unique. For a Lambda pass lambda.code; for a table pass dynamodb.partitionKey.",
-    inputSchema: { type: z.enum(SERVICE_TYPES), name: z.string().min(1), lambda: lambdaShape, sqs: sqsShape, dynamodb: dynamoShape, eventbridge: busShape },
+    description: "Add a service. Names must be unique. For a Lambda, EC2 or ECS service pass lambda.code; for a table pass dynamodb.partitionKey. Other settings use the key named after the service type (alarm for cloudwatch).",
+    inputSchema: { type: z.enum(SERVICE_TYPES), name: z.string().min(1), lambda: lambdaShape, sqs: sqsShape, dynamodb: dynamoShape, eventbridge: busShape, ...moreShapes },
   },
-  async ({ type, name, lambda, sqs, dynamodb, eventbridge }) =>
+  async ({ type, name, lambda, sqs, dynamodb, eventbridge, ...more }) =>
     mutate(`added ${type} ${name}`, (s) => {
       if (s.arch.nodes.some((n) => n.name === name)) throw new Error(`A service named "${name}" already exists.`);
       let id = slug(name);
       while (s.arch.nodes.some((n) => n.id === id)) id += "-x";
       const n: ServiceNode = { id, type, name, config: defaultConfig(type) };
       s.arch.nodes.push(n);
-      applyConfig(n, { lambda, sqs, dynamodb, eventbridge }, s.arch);
+      applyConfig(n, { lambda, sqs, dynamodb, eventbridge, ...more }, s.arch);
       if (!s.injection.nodeId && SERVICE_META[type].injectable) s.injection.nodeId = id;
     }),
 );
@@ -301,17 +373,17 @@ server.registerTool(
   "update_service",
   {
     title: "Update a service",
-    description: "Change a service's settings or Lambda code, or rename it. Only the fields you pass change.",
-    inputSchema: { name: z.string(), rename: z.string().min(1).optional(), lambda: lambdaShape, sqs: sqsShape, dynamodb: dynamoShape, eventbridge: busShape },
+    description: "Change a service's settings or code, or rename it. Only the fields you pass change.",
+    inputSchema: { name: z.string(), rename: z.string().min(1).optional(), lambda: lambdaShape, sqs: sqsShape, dynamodb: dynamoShape, eventbridge: busShape, ...moreShapes },
   },
-  async ({ name, rename, lambda, sqs, dynamodb, eventbridge }) =>
+  async ({ name, rename, lambda, sqs, dynamodb, eventbridge, ...more }) =>
     mutate(`updated ${name}`, (s) => {
       const n = find(s.arch, name);
       if (rename && rename !== n.name) {
         if (s.arch.nodes.some((x) => x.name === rename)) throw new Error(`A service named "${rename}" already exists.`);
         n.name = rename;
       }
-      applyConfig(n, { lambda, sqs, dynamodb, eventbridge }, s.arch);
+      applyConfig(n, { lambda, sqs, dynamodb, eventbridge, ...more }, s.arch);
     }),
 );
 
@@ -363,11 +435,11 @@ server.registerTool(
     title: "Set the test input",
     description: "Where test data enters and what it looks like. {{i}} in the payload is the message number (1, 2, …), {{uuid}} a random id.",
     inputSchema: {
-      target: z.string().describe("Name of an apigw, sqs, sns, s3 or lambda service"),
+      target: z.string().describe(`Name of a ${SERVICE_TYPES.filter((t) => SERVICE_META[t].injectable).join(", ")} service`),
       payload: z.string().describe("Message / request body / object body template, usually JSON"),
       count: z.number().int().min(1).max(200).optional(),
       intervalMs: z.number().min(0).max(60000).optional(),
-      key: z.string().optional().describe("S3 object key template, for an s3 target"),
+      key: z.string().optional().describe("S3 object key template (s3 target) or partition key template (kinesis target)"),
     },
   },
   async ({ target, payload, count, intervalMs, key }) =>

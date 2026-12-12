@@ -1,7 +1,7 @@
 import type { Architecture, Chaos, Injection, ServiceNode } from "./model";
 import type { SimLimits } from "./sim/engine";
 import type { SimEvent } from "./sim/events";
-import { TEMPLATES, bucket, edge, fn, queue, table } from "./templates";
+import { TEMPLATES, bucket, edge, fn, queue, svc, table } from "./templates";
 
 /**
  * Drills: a small architecture with a classic production bug, a check
@@ -367,4 +367,155 @@ const duplicates: Drill = {
   },
 };
 
-export const DRILLS: Drill[] = [duplicates, visibility, partialBatch, noDlq, spike, lost, loop];
+// ---- 8. database connections ------------------------------------------------------------
+
+const connections: Drill = {
+  id: "rds-connections",
+  title: "Lambda burst exhausts database connections",
+  symptom: "A traffic spike, and the database refuses most orders.",
+  watch: "40 orders arrive at once. The Lambda scales out to 40 copies, each opening its own connection to a database that allows 10. Count the refused inserts.",
+  why: "Lambda scales by running more copies, and without pooling each copy holds its own database connection. Relational databases have a hard connection limit, so a burst that Lambda handles easily takes the database down. RDS Proxy keeps a shared pool and multiplexes the copies over it.",
+  arch: {
+    name: "Drill: database connections",
+    nodes: [
+      queue("q", "orders-queue", { batchSize: 1, visibilityTimeoutSec: 30, maxReceiveCount: 2 }),
+      fn(
+        "save",
+        "save-order",
+        `export async function handler(event, ctx) {
+  for (const record of event.Records) {
+    const order = JSON.parse(record.body);
+    await ctx.rds.insert("orders", { id: order.orderId, amount: order.amount });
+  }
+}
+`,
+        { concurrency: 100, durationMs: 800 },
+      ),
+      svc("db", "rds", "orders-db", { rds: { maxConnections: 10, proxy: false } }),
+      queue("dlq", "orders-dlq"),
+    ],
+    edges: [edge("q", "save"), edge("save", "db"), edge("q", "dlq")],
+  },
+  injection: { nodeId: "q", payload: '{ "orderId": "ord-{{i}}", "amount": 30 }', count: 40, intervalMs: 0 },
+  check(events) {
+    const refused = all(events, "rds", "db").filter((r) => r.error === "too many connections").length;
+    const saved = all(events, "rds", "db").filter((r) => r.op === "insert" && !r.error).length;
+    if (refused) return { ok: false, headline: `${refused} inserts refused with "too many clients"; ${saved} of 40 orders saved, the rest retried or went to the DLQ.` };
+    return { ok: true, headline: `All ${saved} orders saved; no connection errors.` };
+  },
+  fix: {
+    label: "Put RDS Proxy in front of the database",
+    explain: "The proxy pools connections, so 40 Lambda copies share a few database connections instead of each opening its own. Capping the Lambda's concurrency at the connection limit also works, at the cost of throughput.",
+    apply: (a) => ({ ...a, nodes: a.nodes.map((n) => (n.id === "db" ? { ...n, config: { rds: { ...n.config.rds!, proxy: true } } } : n)) }),
+  },
+};
+
+// ---- 9. poison record in a stream ---------------------------------------------------------
+
+const poisonRecord: Drill = {
+  id: "kinesis-poison",
+  title: "Poison record blocks a Kinesis shard",
+  symptom: "One bad event stalls everything behind it, then a whole batch vanishes.",
+  watch: "Event 4 is for a deleted account, and the handler throws on it. Lambda retries the whole batch, and nothing else on that shard moves until the retries run out. Then the batch, good events included, is skipped.",
+  why: "Stream consumers keep records in order, so a failing batch is retried and blocks its shard instead of being set aside like an SQS message. When the retries run out the whole batch is skipped: the good records in it are lost along with the bad one.",
+  arch: {
+    name: "Drill: poison record",
+    nodes: [
+      svc("events", "kinesis", "user-events", { kinesis: { shards: 1, batchSize: 3, maxRetries: 3 } }),
+      fn(
+        "profile",
+        "update-profile",
+        `const DELETED = new Set(["u-4"]); // accounts the profile store no longer has
+
+export async function handler(event, ctx) {
+  for (const record of event.Records) {
+    const e = JSON.parse(atob(record.kinesis.data));
+    if (DELETED.has(e.user)) throw new Error(\`No profile for \${e.user}\`);
+    await ctx.dynamo.put({ userId: e.user, lastSeen: e.n });
+  }
+}
+`,
+      ),
+      table("profiles", "profiles", "userId"),
+    ],
+    edges: [edge("events", "profile"), edge("profile", "profiles")],
+  },
+  injection: { nodeId: "events", payload: '{ "n": {{i}}, "user": "u-{{i}}" }', key: "all", count: 9, intervalMs: 150 },
+  check(events) {
+    const lost = all(events, "dropped", "events").length;
+    const saved = all(events, "ddb_put", "profiles").length;
+    if (lost) return { ok: false, headline: `${saved} of 9 events saved. The batch with event 4 was retried, blocked the shard, then skipped with the good events in it.` };
+    return { ok: true, headline: `${saved} of 9 events saved; event 4 was logged and skipped on its own.` };
+  },
+  fix: {
+    label: "Skip bad records instead of throwing",
+    explain: "The handler checks each record and logs the ones it can't use instead of failing the batch. (Reporting batchItemFailures or adding an on-failure destination are the other ways out.)",
+    apply: (a) =>
+      setCode(
+        a,
+        "profile",
+        `const DELETED = new Set(["u-4"]); // accounts the profile store no longer has
+
+export async function handler(event, ctx) {
+  for (const record of event.Records) {
+    const e = JSON.parse(atob(record.kinesis.data));
+    if (DELETED.has(e.user)) {
+      console.warn("skipping event for deleted account", e.user, record.kinesis.sequenceNumber);
+      continue;
+    }
+    await ctx.dynamo.put({ userId: e.user, lastSeen: e.n });
+  }
+}
+`,
+      ),
+  },
+};
+
+// ---- 10. server capacity ------------------------------------------------------------------
+
+const capacity: Drill = {
+  id: "server-capacity",
+  title: "Fixed servers behind a load balancer",
+  symptom: "A flash sale, and a third of shoppers get 503.",
+  watch: "60 requests arrive within a second. 2 EC2 instances × 2 workers can run 4 at a time and queue 20 more. Count the 503s.",
+  why: "Unlike Lambda, servers have a fixed capacity. When every worker is busy, requests wait; when the wait queue is full, the load balancer turns them away. Auto Scaling adds instances, but it takes minutes, so you need headroom or a queue in front for spikes.",
+  arch: {
+    name: "Drill: server capacity",
+    nodes: [
+      svc("lb", "alb", "shop-lb"),
+      {
+        id: "web",
+        type: "ec2",
+        name: "shop-servers",
+        config: {
+          lambda: {
+            ...svc("x", "ec2", "x").config.lambda!,
+            instances: 2,
+            concurrency: 2,
+            durationMs: 300,
+            code: `export async function handler(event) {
+  const order = JSON.parse(event.body);
+  return { statusCode: 200, body: JSON.stringify({ ok: true, item: order.item }) };
+}
+`,
+          },
+        },
+      },
+    ],
+    edges: [edge("lb", "web")],
+  },
+  injection: { nodeId: "lb", payload: '{ "item": "sneakers-{{i}}" }', count: 60, intervalMs: 15 },
+  check(events) {
+    const r = all(events, "api_response", "lb");
+    const bad = r.filter((x) => x.status === 503).length;
+    if (bad) return { ok: false, headline: `${bad} of ${r.length} requests got 503: the servers and their wait queues were full.` };
+    return { ok: true, headline: `All ${r.length} requests served.` };
+  },
+  fix: {
+    label: "Run 6 instances",
+    explain: "Three times the capacity absorbs the spike. In production, scale on request count with enough headroom, since new instances take minutes to start.",
+    apply: (a) => ({ ...a, nodes: a.nodes.map((n) => (n.id === "web" ? { ...n, config: { lambda: { ...n.config.lambda!, instances: 6 } } } : n)) }),
+  },
+};
+
+export const DRILLS: Drill[] = [duplicates, visibility, partialBatch, noDlq, spike, lost, loop, connections, poisonRecord, capacity];

@@ -1,4 +1,4 @@
-import { NO_CHAOS, type Architecture, type Chaos, type Injection } from "./model";
+import { NO_CHAOS, isCompute, type Architecture, type Chaos, type Injection } from "./model";
 import { DEFAULT_LIMITS, simulate, type LambdaRunner, type SimLimits } from "./sim/engine";
 import type { SimEvent } from "./sim/events";
 import { reduce } from "./view";
@@ -68,8 +68,14 @@ export function analyze(arch: Architecture, events: SimEvent[]): Analysis {
   const dropped = new Map<string, number>();
   for (const e of events) if (e.type === "dropped" && e.nodeId) dropped.set(e.nodeId, (dropped.get(e.nodeId) ?? 0) + 1);
   for (const [id, n] of dropped) {
-    problems.push(`${n} event${n > 1 ? "s" : ""} to ${name(id)} silently discarded after the async retries.`);
-    hints.push(`Don't let ${name(id)} lose async events: put an SQS queue (with a DLQ) between its trigger and the function.`);
+    const t = byId.get(id)?.type;
+    if (t === "kinesis" || t === "dynamodb") {
+      problems.push(`${n} batch${n > 1 ? "es" : ""} of records from ${name(id)} skipped and lost after the retries (the shard was blocked meanwhile).`);
+      hints.push(`Handle bad records in ${name(id)}'s consumer (catch, log, and move on) so one record can't block the shard and then take its whole batch down with it.`);
+    } else {
+      problems.push(`${n} event${n > 1 ? "s" : ""} to ${name(id)} silently discarded after the async retries.`);
+      hints.push(`Don't let ${name(id)} lose async events: put an SQS queue (with a DLQ) between its trigger and the function.`);
+    }
   }
 
   // Messages still retrying when the run was cut off
@@ -78,7 +84,7 @@ export function analyze(arch: Architecture, events: SimEvent[]): Analysis {
     const stuck = [...(view.nodes[n.id]?.messages.values() ?? [])].filter((m) => m.state === "visible" || m.state === "inflight").length;
     if (!stuck || reason === "done") continue;
     const hasDlq = arch.edges.some((e) => e.source === n.id && byId.get(e.target)?.type === "sqs");
-    const consumer = arch.edges.some((e) => e.source === n.id && byId.get(e.target)?.type === "lambda");
+    const consumer = arch.edges.some((e) => e.source === n.id && isCompute(byId.get(e.target)?.type ?? "s3"));
     if (!consumer) continue; // a queue nobody reads (e.g. a DLQ) is supposed to hold messages
     problems.push(`${stuck} message${stuck > 1 ? "s" : ""} in ${n.name} still retrying ${hasDlq ? "" : "with no DLQ "}when the run was stopped.`);
     hints.push(hasDlq ? `Lower maxReceiveCount on ${n.name}, or fix the failing handler.` : `Add a dead-letter queue to ${n.name} (connect it to another queue) so failing messages stop retrying.`);
@@ -102,12 +108,18 @@ export function analyze(arch: Architecture, events: SimEvent[]): Analysis {
       const edge = arch.edges.find((x) => x.id === e.edgeId);
       const s = edge && byId.get(edge.source);
       const t = edge && byId.get(edge.target);
-      if (s?.type === "lambda" && (t?.type === "sqs" || t?.type === "sns" || t?.type === "eventbridge")) {
+      if (s && t && isCompute(s.type) && ["sqs", "sns", "eventbridge", "stepfunctions", "kinesis", "firehose"].includes(t.type)) {
         const k = `messages ${s.name} → ${t.name}`;
         effects.set(k, (effects.get(k) ?? 0) + 1);
       }
     }
   }
+  const rows = new Map<string, Set<string>>();
+  for (const e of events) {
+    if (e.type === "email") effects.set(`emails sent by ${name(e.nodeId)}`, (effects.get(`emails sent by ${name(e.nodeId)}`) ?? 0) + 1);
+    if (e.type === "rds" && e.op === "insert" && !e.error && e.id !== undefined) (rows.get(e.nodeId) ?? rows.set(e.nodeId, new Set()).get(e.nodeId)!).add(`${e.table}/${e.id}`);
+  }
+  for (const [id, keys] of rows) effects.set(`rows in ${name(id)}`, keys.size);
   for (const [id, keys] of s3Keys) effects.set(`objects in ${name(id)}`, keys.size);
   for (const [id, keys] of ddbKeys) effects.set(`items in ${name(id)}`, keys.size);
 

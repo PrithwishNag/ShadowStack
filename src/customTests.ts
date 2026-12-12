@@ -1,4 +1,4 @@
-import { CHECK_METRICS, CHECK_OPS, FAULT_KINDS, NO_CHAOS, SERVICE_META, type Architecture, type Chaos, type Check, type CustomTest, type Injection } from "./model";
+import { CHECK_METRICS, CHECK_OPS, FAULT_KINDS, NO_CHAOS, SERVICE_META, isCompute, type Architecture, type ServiceType, type Chaos, type Check, type CustomTest, type Injection } from "./model";
 import { DEFAULT_LIMITS, simulate, type EngineFault, type LambdaRunner } from "./sim/engine";
 import type { SimEvent } from "./sim/events";
 import type { TestResult } from "./suite";
@@ -11,6 +11,9 @@ import { reduce } from "./view";
  */
 
 export const customId = (t: CustomTest) => `custom:${t.id}`;
+
+/** Services a test can break: compute fails, times out or slows; the rest become unavailable. */
+export const canFault = (t: ServiceType) => !["apigw", "alb", "cognito", "cloudwatch"].includes(t);
 
 const LIMITS = { ...DEFAULT_LIMITS, maxVirtualMs: 180_000, maxEvents: 8000 };
 
@@ -29,9 +32,9 @@ export function testProblems(arch: Architecture, t: CustomTest): string[] {
     const n = names.get(f.service);
     if (!n) out.push(`Fault service "${f.service}" doesn't exist.`);
     else if (!FAULT_KINDS.includes(f.kind)) out.push(`Unknown fault kind "${f.kind}".`);
-    else if (n.type === "lambda" && f.kind === "unavailable") out.push(`Use "error" for Lambda "${n.name}"; "unavailable" is for S3, DynamoDB, SQS, SNS and EventBridge.`);
-    else if (n.type !== "lambda" && f.kind !== "unavailable") out.push(`"${f.kind}" only applies to Lambdas; use "unavailable" for ${SERVICE_META[n.type].label} "${n.name}".`);
-    else if (n.type === "apigw") out.push(`API Gateway "${n.name}" can't have faults; put the fault on its Lambda.`);
+    else if (!canFault(n.type)) out.push(`${SERVICE_META[n.type].label} "${n.name}" can't have faults; put the fault on the service behind it.`);
+    else if (isCompute(n.type) && f.kind === "unavailable") out.push(`Use "error" for ${SERVICE_META[n.type].label} "${n.name}"; "unavailable" is for services your code calls (S3, DynamoDB, SQS, RDS…).`);
+    else if (!isCompute(n.type) && f.kind !== "unavailable") out.push(`"${f.kind}" only applies to Lambda, EC2 and ECS; use "unavailable" for ${SERVICE_META[n.type].label} "${n.name}".`);
   }
   for (const c of t.checks ?? []) {
     if (!CHECK_METRICS.includes(c.metric)) out.push(`Unknown check metric "${c.metric}".`);
@@ -96,7 +99,17 @@ function measure(arch: Architecture, events: SimEvent[], c: Check): number {
       return events.filter((e) => e.type === "publish" && inScope(e.nodeId)).length;
     case "rejected_writes":
       return events.filter((e) => e.type === "ddb_put" && e.conditionFailed && inScope(e.nodeId)).length;
+    case "emails":
+      return events.filter((e) => e.type === "email" && inScope(e.nodeId)).length;
+    case "rows":
+      for (const node of arch.nodes) if (node.type === "rds" && inScope(node.id)) n += [...(view.nodes[node.id]?.rows.keys() ?? [])].filter(prefixOk).length;
+      return n;
+    case "failed_executions":
+      return events.filter((e) => e.type === "sfn_end" && e.status === "failed" && inScope(e.nodeId)).length;
+    case "alarms":
+      return events.filter((e) => e.type === "alarm" && inScope(e.nodeId)).length;
   }
+  return 0;
 }
 
 const compare = (a: number, op: Check["op"], b: number) => (op === "==" ? a === b : op === "!=" ? a !== b : op === ">=" ? a >= b : op === "<=" ? a <= b : op === ">" ? a > b : a < b);

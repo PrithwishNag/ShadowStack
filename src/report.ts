@@ -17,8 +17,13 @@ export interface RunReport {
   lost: string[];
   s3Objects: Record<string, { key: string; body: string; writes: number }[]>;
   dynamoItems: Record<string, unknown[]>;
+  /** RDS rows, SES emails, Step Functions executions, alarms (only for services in the diagram). */
+  rdsRows?: Record<string, unknown[]>;
+  emails?: Record<string, { to: string; subject: string }[]>;
+  executions?: Record<string, { id: string; status: string; error?: string }[]>;
+  alarms?: string[];
   log: string[];
-  cost: { perMillionInputs: number | null; monthlyAt100kPerDay: number | null; topCosts: string[]; note: string };
+  cost: { perMillionInputs: number | null; alwaysOnMonthly: number; monthlyAt100kPerDay: number | null; topCosts: string[]; note: string };
   /** Set when a "break it" drill is loaded: did this run show the bug? */
   drill?: { title: string; ok: boolean; headline: string };
 }
@@ -36,6 +41,7 @@ export function summarizeRun(arch: Architecture, events: SimEvent[]): RunReport 
   const s3Objects: RunReport["s3Objects"] = {};
   const dynamoItems: RunReport["dynamoItems"] = {};
   const apiResponses: RunReport["apiResponses"] = [];
+  const extra: Pick<RunReport, "rdsRows" | "emails" | "executions" | "alarms"> = {};
   for (const n of arch.nodes) {
     const nv = view.nodes[n.id];
     if (!nv) continue;
@@ -45,7 +51,11 @@ export function summarizeRun(arch: Architecture, events: SimEvent[]): RunReport 
     }
     if (n.type === "s3") s3Objects[n.name] = [...nv.objects.values()].slice(0, 10).map((o) => ({ key: o.key, body: clip(o.body), writes: o.writes }));
     if (n.type === "dynamodb") dynamoItems[n.name] = [...nv.items.values()].slice(0, 10).map((i) => i.item);
-    if (n.type === "apigw") for (const r of nv.requests.values()) if (r.status) apiResponses.push({ status: r.status, body: clip(r.response ?? "", 200) });
+    if (n.type === "apigw" || n.type === "alb") for (const r of nv.requests.values()) if (r.status) apiResponses.push({ status: r.status, body: clip(r.response ?? "", 200) });
+    if (n.type === "rds") (extra.rdsRows ??= {})[n.name] = [...nv.rows.entries()].slice(0, 10).map(([k, r]) => ({ key: k, ...r.row }));
+    if (n.type === "ses") (extra.emails ??= {})[n.name] = nv.emails.slice(0, 10).map((m) => ({ to: m.to, subject: m.subject }));
+    if (n.type === "stepfunctions") (extra.executions ??= {})[n.name] = [...nv.executions.values()].slice(0, 10).map((x) => ({ id: x.execId, status: x.status, ...(x.error ? { error: clip(x.error, 200) } : {}) }));
+    if (n.type === "cloudwatch" && nv.alarm) (extra.alarms ??= []).push(`${n.name}: ${nv.alarm.reason}`);
   }
 
   return {
@@ -63,9 +73,11 @@ export function summarizeRun(arch: Architecture, events: SimEvent[]): RunReport 
     lost: events.filter((e) => e.type === "dropped" && e.nodeId).map((e) => (e.type === "dropped" ? e.detail : "")).slice(0, 10),
     s3Objects,
     dynamoItems,
+    ...extra,
     log: view.log.slice(-40).map((l) => `${(l.t / 1000).toFixed(2)}s ${l.text}`),
     cost: {
       perMillionInputs: cost.unbounded ? null : +cost.perMillionInputs.toFixed(2),
+      alwaysOnMonthly: +cost.fixedMonthly.toFixed(2),
       monthlyAt100kPerDay: cost.unbounded ? null : +cost.monthly(100_000).toFixed(2),
       topCosts: cost.lines.slice(0, 5).map((l) => `${l.name}: ${l.detail}`),
       note: cost.unbounded ? "Unbounded: the run was cut off while still going." : "USD, approximate us-east-1 on-demand list prices, no free tier.",

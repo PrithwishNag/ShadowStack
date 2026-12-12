@@ -9,7 +9,9 @@ It's built for the behaviour that bites in production:
 - **At-least-once delivery.** Turn on duplicate deliveries and watch 5 payments become 7 charges. Then make the handler idempotent with a conditional write and watch it drop back to 5.
 - **Retries and DLQs.** A poison message is received, fails, becomes visible again after the visibility timeout, and moves to the dead-letter queue after `maxReceiveCount` attempts.
 - **Lost events.** Async invocations (S3, SNS) retry twice, then the event is discarded unless you handle it.
-- **Throttling.** Cap concurrency and watch the backlog and retries build up.
+- **Throttling and capacity.** Cap Lambda concurrency, or give two EC2 instances a flash sale, and watch the backlog, the 503s and the alarm.
+- **Ordering.** A poison record blocks its Kinesis shard until the retries run out; a failing FIFO message holds up its group.
+- **Limits that bite.** 40 Lambda copies against a database that allows 10 connections; then add RDS Proxy.
 
 Everything runs **in your browser**. There's no AWS account, no backend and no API key, and nothing is deployed.
 
@@ -22,7 +24,7 @@ npm run dev        # http://127.0.0.1:5174
 npm run build && npm run preview   # http://127.0.0.1:4174
 ```
 
-Pick a starting point from **Templates**, click **Send & run**, then click any service to inspect it. **File** has new/import/export, share links and the AI folder; **View** has the light and dark themes, auto-arrange and fit to screen. The palette's **More** button adds EventBridge and lists the services that aren't simulated yet.
+Pick a starting point from **Templates**, click **Send & run**, then click any service to inspect it. **File** has new/import/export, share links and the AI folder; **View** has the light and dark themes, auto-arrange and fit to screen. The palette's **More** button has the other 13 services, grouped by category, and lists the ones that aren't simulated yet.
 
 ## Test suite
 
@@ -41,7 +43,7 @@ Pick a starting point from **Templates**, click **Send & run**, then click any s
 
 Custom tests sit at the top of the **Test it** tab. Write one with **New test** (pick faults under *When* and checks under *Then*), or let your AI assistant add one through the MCP tool `add_test` (`list_tests` / `remove_test` list and delete them). Either can edit them afterwards. Tests are saved with the diagram, so share links and exports include them. A custom test is declarative, with no code:
 
-- **Setup:** input overrides (target, payload, count, interval), chaos percentages, and **faults** on named services: a Lambda that fails, times out or runs N× slower, or an S3/DynamoDB/SQS/SNS/EventBridge service that is unavailable. Each fault can be limited to a time window, a percentage of calls, or payloads containing some text.
+- **Setup:** input overrides (target, payload, count, interval), chaos percentages, and **faults** on named services: a Lambda, EC2 or ECS service that fails, times out or runs N× slower, or a service your code calls (S3, DynamoDB, SQS, RDS, ElastiCache…) that is unavailable. Each fault can be limited to a time window, a percentage of calls, or payloads containing some text.
 - **Checks:** what must be true afterwards, e.g. `items in invoices == number of inputs`, `lost == 0`, `api_responses with status 5xx == 0`. The metrics are objects, items, messages_left, dlq, invocations, failures, api_responses, lost, published and rejected_writes.
 
 A test also fails if the run never settles. The score counts custom and built-in tests together.
@@ -50,7 +52,7 @@ Each result says what broke, where, and how to fix it. **Run this one** reruns a
 
 ## Drills
 
-The **Test it** tab also has 7 drills, each a small architecture with a classic production bug: duplicate deliveries, a visibility timeout shorter than the Lambda, one bad record failing a whole batch, a poison message with no DLQ, a traffic spike on a synchronous API, async events silently dropped, and an S3 trigger that writes to its own bucket. Run it, watch it break, read why, click **Apply fix**, run it again.
+The **Test it** tab also has 10 drills, each a small architecture with a classic production bug: duplicate deliveries, a visibility timeout shorter than the Lambda, one bad record failing a whole batch, a poison message with no DLQ, a traffic spike on a synchronous API, async events silently dropped, an S3 trigger that writes to its own bucket, a Lambda burst exhausting database connections, a poison record blocking a Kinesis shard, and fixed servers overwhelmed by a spike. Run it, watch it break, read why, click **Apply fix**, run it again.
 
 ## Cost estimate
 
@@ -80,16 +82,28 @@ How it stays safe: the server talks over stdio (no network port) and never runs 
 | Service | Simulated behaviour |
 |---|---|
 | **API Gateway** | Proxy integration to Lambda: waits for `{ statusCode, body }`, returns 502 on error, 504 on timeout, 429 when throttled. Integration to SQS/SNS: fire-and-forget, returns the MessageId. |
-| **SQS** | Standard queue. Batch size, visibility timeout, `maxReceiveCount`, and a redrive to a DLQ (connect a queue to another queue). Partial batch responses (`batchItemFailures`) are supported. |
+| **SQS** | Standard or FIFO queue. Batch size, visibility timeout, `maxReceiveCount`, and a redrive to a DLQ (connect a queue to another queue). Partial batch responses (`batchItemFailures`) are supported. FIFO: ordered per message group, no duplicate deliveries, content-based deduplication for 5 minutes, and a failing message blocks its group. |
 | **Lambda** | Runs **your real JavaScript handler**. Timeout, reserved concurrency and simulated run time are configurable. Async invokes retry twice, then the event is dropped. |
 | **S3** | Object store with event notifications to Lambda (connect bucket → Lambda). |
-| **DynamoDB** | Table with a partition key. `put` supports `ifNotExists` (a conditional write that throws `ConditionalCheckFailedException`). |
+| **DynamoDB** | Table with a partition key. `put` supports `ifNotExists` (a conditional write that throws `ConditionalCheckFailedException`). Connect a table to a Lambda to turn on its **stream**: INSERT / MODIFY records in order, with Kinesis-style blocking retries (3, then skipped). |
 | **SNS** | Fan-out: every subscribed queue or Lambda gets its own copy. |
-| **EventBridge** | A bus with one rule per target (Lambda, SQS, SNS). Rules use event patterns: exact values, nested fields, `prefix`, `suffix`, `anything-but`, `numeric`, `exists` and `equals-ignore-case`; `{}` matches everything. Events that match no rule are counted; a non-JSON event is rejected (`MalformedDetail`). Lambda targets are async invokes, so failed events are dropped after 2 retries unless a queue sits in between. |
+| **EventBridge** | A bus with one rule per target (Lambda, SQS, SNS, Step Functions, Kinesis, Firehose). Rules use event patterns: exact values, nested fields, `prefix`, `suffix`, `anything-but`, `numeric`, `exists` and `equals-ignore-case`; `{}` matches everything. Events that match no rule are counted; a non-JSON event is rejected (`MalformedDetail`). Lambda targets are async invokes, so failed events are dropped after 2 retries unless a queue sits in between. |
+
+| **EC2 / ECS Fargate** | Run your handler like a Lambda, but with fixed capacity: instances (tasks) × workers. Requests from an API, a load balancer or a queue wait when every worker is busy, up to 5× capacity, then get 503. Billed per hour in the cost estimate. |
+| **Load Balancer** | Round-robin across Lambda, EC2 and ECS targets; 502 when the target fails, 504 on timeout, 503 when overloaded. |
+| **Cognito** | A user pool in front of an API Gateway or load balancer. The request body must carry a user's `token` (a stand-in for the Authorization header); otherwise 401 and your code never runs. Handlers see `requestContext.authorizer.claims.username`. |
+| **Step Functions** | Runs connected Lambdas as steps in order (reorder them in the inspector), passing each output to the next step. A failing step retries with backoff (1 s, 2 s, 4 s…), then the execution fails. Started by an API, an EventBridge rule, a test input or `ctx.sfn.start`. |
+| **Kinesis Data Streams** | Shards by partition key; records are processed in order, one batch per shard at a time. A failing batch is retried and blocks its shard, then is skipped and its records are lost. Record data is base64, as in AWS. |
+| **Firehose** | Buffers records and writes them to S3 as one file when the buffer fills or the time runs out. |
+| **RDS** | A relational store (`insert`, `update`, `select`; `id` is the primary key, duplicates are rejected) with a connection limit. Without RDS Proxy, every concurrent invocation holds a connection; past the limit, calls fail with "too many clients". |
+| **ElastiCache** | Key-value cache with TTLs; hits and misses are counted. |
+| **Secrets Manager** | Named secrets your code reads with `ctx.secrets.get`. Use made-up values: they travel in share links. |
+| **SES** | Emails land in an outbox you can read; nothing is sent. |
+| **CloudWatch Alarm** | Watches one service (errors, throttles, 5xx, messages on a queue, failed executions, lost events) and notifies an SNS topic when the threshold is crossed. |
 
 To remove a connection, click it and press the red × on its label (or Delete).
 
-**Connections are permissions.** A Lambda can only call the services it's connected to. Anything else throws `AccessDenied`, the way a missing IAM policy would.
+**Connections are permissions.** A Lambda, EC2 or ECS service can only call the services it's connected to. Anything else throws `AccessDenied`, the way a missing IAM policy would.
 
 ## Writing handlers
 
@@ -109,8 +123,14 @@ export async function handler(event, ctx) {
 | `ctx.sqs.send(body, { queue? })` | |
 | `ctx.sns.publish(message, { topic? })` | |
 | `ctx.events.put({ source, "detail-type", detail }, { bus? })` | |
+| `ctx.sfn.start(input, { stateMachine? })` | returns `{ executionArn }` |
+| `ctx.kinesis.put(data, { partitionKey, stream? })` / `ctx.firehose.put(record, { stream? })` | |
+| `ctx.rds.insert(table, row)` / `ctx.rds.update(table, id, patch)` / `ctx.rds.select(table, where?)` | `{ db? }` as the last argument |
+| `ctx.cache.get(key)` / `ctx.cache.set(key, value, { ttlSec? })` / `ctx.cache.del(key)` | `get` returns `null` on a miss |
+| `ctx.secrets.get(name, { store? })` | |
+| `ctx.ses.send({ to, subject, body }, { identity? })` | |
 
-The name option is only needed when the Lambda is connected to more than one service of that type. Events have the same shape as real AWS events (`Records[].body`, `Records[].s3.object.key`, `event.body` for API Gateway, and so on), so handlers port over with small changes.
+The name option is only needed when the handler is connected to more than one service of that type. Events have the same shape as real AWS events (`Records[].body`, `Records[].s3.object.key`, `Records[].kinesis.data`, `event.body` for API Gateway and load balancers, and so on), so handlers port over with small changes.
 
 ## How it works
 
@@ -121,12 +141,12 @@ The name option is only needed when the Lambda is connected to more than one ser
 
 ## What's not simulated
 
-IAM policies beyond "is it connected", VPCs and networking, exact AWS latencies and limits, FIFO queues, DynamoDB streams, Step Functions, Kinesis, SES, ECS, Cognito, CloudWatch alarms and ElastiCache (yet). Retry delays for async invocations are compressed from minutes to seconds so you can watch them.
+IAM policies beyond "is it connected", VPCs and networking, Route 53, CloudFront, AppSync, MSK, OpenSearch, Glue and Athena, auto scaling, SQL beyond simple inserts, updates and equality filters, Step Functions branching (Choice, Parallel, Map), and exact AWS latencies and limits. Retry delays (async invokes, Step Functions backoff) and CloudWatch evaluation periods are compressed from minutes to seconds so you can watch them.
 
 ## Tests
 
 ```bash
-npm test   # engine, EventBridge, drills (broken → fixed), cost, suite and custom-test tests
+npm test   # engine, all 19 services, templates, drills (broken → fixed), cost, suite and custom-test tests
 ```
 
 *Not affiliated with or endorsed by Amazon Web Services. AWS service names are used descriptively.*

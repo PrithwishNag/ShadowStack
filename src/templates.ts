@@ -1,5 +1,5 @@
 import type { Architecture, Chaos, Injection, ServiceNode } from "./model";
-import { DEFAULT_LAMBDA, DEFAULT_SQS, NO_CHAOS } from "./model";
+import { DEFAULT_LAMBDA, DEFAULT_SERVER, DEFAULT_SQS, NO_CHAOS, defaultConfig, type ServiceConfig, type ServiceType } from "./model";
 
 export interface Template {
   id: string;
@@ -20,6 +20,9 @@ export const queue = (id: string, name: string, extra: Partial<typeof DEFAULT_SQ
 export const bucket = (id: string, name: string): ServiceNode => ({ id, type: "s3", name, config: {} });
 export const table = (id: string, name: string, partitionKey: string): ServiceNode => ({ id, type: "dynamodb", name, config: { dynamodb: { partitionKey } } });
 export const edge = (source: string, target: string) => ({ id: `${source}->${target}`, source, target });
+/** Any service with its default config, plus overrides. */
+export const svc = (id: string, type: ServiceType, name: string, config: ServiceConfig = {}): ServiceNode => ({ id, type, name, config: { ...defaultConfig(type), ...config } });
+export const server = (id: string, type: "ec2" | "ecs", name: string, code: string, extra: Partial<typeof DEFAULT_SERVER> = {}): ServiceNode => ({ id, type, name, config: { lambda: { ...DEFAULT_SERVER, ...extra, code } } });
 
 export const TEMPLATES: Template[] = [
   {
@@ -434,6 +437,141 @@ export async function handler(event, ctx) {
       count: 6,
       intervalMs: 300,
     },
+  },
+  {
+    id: "web-app",
+    title: "Web app on containers (load balancer, ECS, RDS, cache)",
+    blurb:
+      "Signed-in users order through a load balancer. An ECS service (2 tasks × 4 workers) reads the product from the cache, falls back to the database, and records the order in RDS. Try removing the token from the request (401), or send 100 requests at once: workers fill up, requests queue, then the load balancer returns 503 and the alarm fires.",
+    arch: {
+      name: "Web app",
+      nodes: [
+        svc("users", "cognito", "customers", {
+          cognito: {
+            users: [
+              { username: "alice", token: "token-alice" },
+              { username: "bob", token: "token-bob" },
+            ],
+          },
+        }),
+        svc("lb", "alb", "web-lb"),
+        server(
+          "web",
+          "ecs",
+          "orders-service",
+          `export async function handler(event, ctx) {
+  const req = JSON.parse(event.body);
+  const user = event.requestContext.authorizer?.claims.username;
+  const password = await ctx.secrets.get("db-password"); // what the app connects with
+
+  // Cache-aside: try the cache, fall back to the database, then fill the cache.
+  const cacheKey = "product:" + req.productId;
+  let product = await ctx.cache.get(cacheKey);
+  if (!product) {
+    const rows = await ctx.rds.select("products", { id: req.productId });
+    product = rows[0] ?? { id: req.productId, price: 25 };
+    await ctx.cache.set(cacheKey, product, { ttlSec: 60 });
+  }
+
+  await ctx.rds.insert("orders", { id: req.orderId, user, productId: product.id, price: product.price });
+  return { statusCode: 201, body: JSON.stringify({ orderId: req.orderId, price: product.price }) };
+}
+`,
+          { instances: 2, concurrency: 4, durationMs: 400 },
+        ),
+        svc("cache", "elasticache", "product-cache"),
+        svc("db", "rds", "orders-db", { rds: { maxConnections: 20, proxy: false } }),
+        svc("secrets", "secrets", "app-secrets", { secrets: { secrets: { "db-password": "example-only" } } }),
+        svc("alarm", "cloudwatch", "lb-5xx", { alarm: { metric: "5xx", threshold: 3 } }),
+        svc("alerts", "sns", "oncall-alerts"),
+      ],
+      edges: [edge("users", "lb"), edge("lb", "web"), edge("web", "cache"), edge("web", "db"), edge("web", "secrets"), edge("lb", "alarm"), edge("alarm", "alerts")],
+    },
+    injection: { nodeId: "lb", payload: '{ "token": "token-alice", "orderId": "ord-{{i}}", "productId": "p-1" }', count: 8, intervalMs: 150 },
+  },
+  {
+    id: "order-workflow",
+    title: "Order workflow (Step Functions, SES, alarm)",
+    blurb:
+      "An API starts a Step Functions execution per order: validate, charge, then ship, which emails the buyer through SES. Cards are declined above $500, so the charge step retries and the last two executions fail, which trips the alarm on failed executions.",
+    arch: {
+      name: "Order workflow",
+      nodes: [
+        { id: "api", type: "apigw", name: "orders-api", config: {} },
+        svc("flow", "stepfunctions", "checkout-flow", { stepfunctions: { order: ["validate", "charge", "ship"], retries: 2 } }),
+        fn(
+          "validate",
+          "validate-order",
+          `export async function handler(order) {
+  if (!order.orderId || !(order.amount > 0)) throw new Error("Invalid order");
+  return { ...order, validated: true };
+}
+`,
+        ),
+        fn(
+          "charge",
+          "charge-card",
+          `export async function handler(order) {
+  if (order.amount > 500) throw new Error(\`Card declined for \${order.orderId} ($\${order.amount})\`);
+  return { ...order, chargeId: "ch_" + order.orderId };
+}
+`,
+        ),
+        fn(
+          "ship",
+          "ship-and-email",
+          `export async function handler(order, ctx) {
+  await ctx.ses.send({
+    to: order.email,
+    subject: \`Order \${order.orderId} is on its way\`,
+    body: \`We charged $\${order.amount} (\${order.chargeId}).\`,
+  });
+  return { ...order, shipped: true };
+}
+`,
+        ),
+        svc("mail", "ses", "notifications"),
+        svc("alarm", "cloudwatch", "failed-orders", { alarm: { metric: "failed_executions", threshold: 1 } }),
+        svc("ops", "sns", "ops-alerts"),
+      ],
+      edges: [edge("api", "flow"), edge("flow", "validate"), edge("flow", "charge"), edge("flow", "ship"), edge("ship", "mail"), edge("flow", "alarm"), edge("alarm", "ops")],
+    },
+    injection: { nodeId: "api", payload: '{ "orderId": "ord-{{i}}", "amount": {{i}}10, "email": "buyer{{i}}@example.com" }', count: 6, intervalMs: 400 },
+  },
+  {
+    id: "clickstream",
+    title: "Clickstream (Kinesis, Firehose, data lake)",
+    blurb:
+      "Click events go into a 2-shard Kinesis stream. A Lambda counts page views per page in DynamoDB and copies every event to Firehose, which batches them into files in an S3 data lake. Try a record with \"page\": null: the batch fails, blocks its shard, and is skipped after the retries.",
+    arch: {
+      name: "Clickstream",
+      nodes: [
+        svc("clicks", "kinesis", "clicks", { kinesis: { shards: 2, batchSize: 5, maxRetries: 2 } }),
+        fn(
+          "agg",
+          "count-page-views",
+          `export async function handler(event, ctx) {
+  const views = {};
+  for (const record of event.Records) {
+    const click = JSON.parse(atob(record.kinesis.data));
+    if (!click.page) throw new Error("click without a page: " + record.kinesis.sequenceNumber);
+    views[click.page] = (views[click.page] ?? 0) + 1;
+    await ctx.firehose.put(click);
+  }
+  for (const [page, n] of Object.entries(views)) {
+    const prev = await ctx.dynamo.get(page);
+    await ctx.dynamo.put({ page, views: (prev?.views ?? 0) + n });
+  }
+}
+`,
+        ),
+        table("views", "page-views", "page"),
+        svc("archive", "firehose", "click-archive", { firehose: { bufferRecords: 10, bufferSeconds: 3, prefix: "clicks/" } }),
+        bucket("lake", "click-lake"),
+      ],
+      edges: [edge("clicks", "agg"), edge("agg", "views"), edge("agg", "archive"), edge("archive", "lake")],
+    },
+    injection: { nodeId: "clicks", payload: '{ "page": "/products/{{i}}", "user": "u-{{i}}" }', key: "u-{{i}}", count: 12, intervalMs: 80 },
   },
 ];
 

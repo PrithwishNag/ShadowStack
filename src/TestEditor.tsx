@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { CHECK_METRICS, CHECK_OPS, SERVICE_META, type Architecture, type Check, type CustomTest, type FaultRule, type ServiceType } from "./model";
-import { describeCheck, describeFault, testProblems } from "./customTests";
+import { CHECK_METRICS, CHECK_OPS, SERVICE_META, type Architecture, type Check, type CustomTest, type FaultRule, type ServiceType, isCompute } from "./model";
+import { canFault, describeCheck, describeFault, testProblems } from "./customTests";
 
 /** What each check metric counts, and which services it can be scoped to. */
 export const METRIC_INFO: Record<Check["metric"], { label: string; types: ServiceType[]; prefix?: boolean; status?: boolean }> = {
@@ -8,16 +8,20 @@ export const METRIC_INFO: Record<Check["metric"], { label: string; types: Servic
   items: { label: "DynamoDB items", types: ["dynamodb"], prefix: true },
   messages_left: { label: "Messages left in queues", types: ["sqs"] },
   dlq: { label: "Messages moved to a DLQ", types: ["sqs"] },
-  invocations: { label: "Lambda invocations", types: ["lambda"] },
-  failures: { label: "Failed Lambda runs", types: ["lambda"] },
-  api_responses: { label: "API responses", types: ["apigw"], status: true },
-  lost: { label: "Events lost silently", types: ["lambda"] },
+  invocations: { label: "Invocations (Lambda, EC2, ECS)", types: ["lambda", "ec2", "ecs"] },
+  failures: { label: "Failed runs (Lambda, EC2, ECS)", types: ["lambda", "ec2", "ecs"] },
+  api_responses: { label: "API / load balancer responses", types: ["apigw", "alb"], status: true },
+  lost: { label: "Events or records lost silently", types: ["lambda", "kinesis", "dynamodb"] },
   published: { label: "Messages published", types: ["sns", "eventbridge"] },
   rejected_writes: { label: "Rejected conditional writes", types: ["dynamodb"] },
+  emails: { label: "Emails sent", types: ["ses"] },
+  rows: { label: "Database rows (RDS)", types: ["rds"], prefix: true },
+  failed_executions: { label: "Failed workflow executions", types: ["stepfunctions"] },
+  alarms: { label: "Alarms that fired", types: ["cloudwatch"] },
 };
 
 const FAULT_LABEL: Record<FaultRule["kind"], string> = { error: "Fails (throws an error)", timeout: "Times out", slow: "Runs slower", unavailable: "Is unavailable" };
-const kindsFor = (t: ServiceType): FaultRule["kind"][] => (t === "lambda" ? ["error", "timeout", "slow"] : ["unavailable"]);
+const kindsFor = (t: ServiceType): FaultRule["kind"][] => (isCompute(t) ? ["error", "timeout", "slow"] : ["unavailable"]);
 
 const slug = (s: string) =>
   s
@@ -34,7 +38,7 @@ export function TestEditor({ arch, initial, existingIds, onSave, onCancel }: { a
   const [showInput, setShowInput] = useState(!!initial?.input);
   const set = (patch: Partial<CustomTest>) => setT((x) => ({ ...x, ...patch }));
   const services = arch.nodes;
-  const faultable = services.filter((n) => n.type !== "apigw");
+  const faultable = services.filter((n) => canFault(n.type));
   const injectable = services.filter((n) => SERVICE_META[n.type].injectable);
 
   const draft = useMemo<CustomTest>(() => {

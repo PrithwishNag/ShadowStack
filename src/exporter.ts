@@ -1,5 +1,5 @@
 import { GIFEncoder, applyPalette, quantize } from "gifenc";
-import { KIND_LABEL, SERVICE_META, connectionKind, type Architecture } from "./model";
+import { SERVICE_META, connectionKind, connectionLabel, type Architecture } from "./model";
 import type { SimEvent } from "./sim/events";
 import { nodeSummary, reduce, type RunView } from "./view";
 import { NODE_W } from "./layout";
@@ -86,7 +86,7 @@ function geometry(arch: Architecture): Geometry {
     }
     const at = cubic(s, c1, c2, t);
     const kind = connectionKind(sa.type, sb.type);
-    edges.push({ id: e.id, d: `M ${s.x} ${s.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${t.x} ${t.y}`, label: at(0.5), at, text: kind ? KIND_LABEL[kind] : "?" });
+    edges.push({ id: e.id, d: `M ${s.x} ${s.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${t.x} ${t.y}`, label: at(0.5), at, text: kind ? connectionLabel(sa.type, sb.type) : "?" });
   }
   return { width: Math.ceil(maxX - minX + PAD * 2), height: Math.ceil(maxY - minY + PAD * 2 + HEAD + FOOT + Math.max(0, extraBottom)), nodes, edges };
 }
