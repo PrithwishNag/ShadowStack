@@ -2,9 +2,9 @@
 
 **Draw an AWS architecture. Send data into it. Watch it flow.**
 
-![ShadowStack demo: run a web app, open a service, break and fix a drill, run the test suite](docs/demo.gif)
+![ShadowStack demo: build a queue → Lambda → DynamoDB pipeline, run it, test it, then break and fix a drill](docs/demo.gif)
 
-<sub>45-second tour. Full-quality video: [docs/demo.mp4](docs/demo.mp4). How to give the demo yourself: [docs/DEMO.md](docs/DEMO.md).</sub>
+<sub>1-minute tour: build a pipeline, run it, test it, then a drill. Full-quality 1080p video: [docs/demo.mp4](docs/demo.mp4). How to give the demo yourself: [docs/DEMO.md](docs/DEMO.md).</sub>
 
 Architecture diagrams are pictures. ShadowStack's are runnable. Connect an SQS queue to a Lambda to an S3 bucket, drop a message on the queue, and watch it move: the Lambda's input event, its logs and return value, and the object that lands in the bucket.
 

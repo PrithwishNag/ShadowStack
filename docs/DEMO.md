@@ -2,7 +2,7 @@
 
 There are three ways to show it, from least to most effort:
 
-1. **Post the recording.** [`demo.mp4`](demo.mp4) is a 45-second tour with captions and no audio, ready for LinkedIn, X or a slide. [`demo.gif`](demo.gif) is the same tour for a README or wiki.
+1. **Post the recording.** [`demo.mp4`](demo.mp4) is a 1-minute 1080p tour with captions and no audio: build a queue → Lambda → DynamoDB pipeline by hand, run it, run the test suite on it, then break and fix a drill. `npm run demo:record` also writes a 4K copy, `demo-4k.mp4` (not committed). [`demo.gif`](demo.gif) is the same tour for a README or wiki.
 2. **Show it live**, using the 3-minute script below.
 3. **Let an AI build it live** over MCP. This one gets the reaction.
 
@@ -61,7 +61,7 @@ Good follow-ups: _"add a CloudWatch alarm on the DLQ that emails on-call"_, _"wh
 
 ## 3. A LinkedIn post
 
-Attach `demo.mp4`, which LinkedIn plays muted with the captions burned in. Keep the text short and lead with the problem:
+Attach `demo-4k.mp4` (or `demo.mp4`), which LinkedIn plays muted with the captions burned in. Keep the text short and lead with the problem:
 
 > Architecture diagrams are pictures. I wanted mine to run.
 >
@@ -80,7 +80,7 @@ Both scripts drive the app in headless Chrome against the preview server. You ne
 ```bash
 npm run build && npm run preview          # terminal 1
 npm i --no-save puppeteer-core            # terminal 2, once
-npm run demo:record                       # docs/demo.mp4 and docs/demo.gif (~1 min)
+npm run demo:record                       # docs/demo-4k.mp4, demo.mp4 (1080p), demo.gif (~2 min)
 npm run demo:screenshots                  # docs/screenshots/*.png
 ```
 

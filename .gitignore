@@ -3,3 +3,5 @@ dist
 .env
 *.log
 dist-mcp
+docs/demo-4k.mp4
+.DS_Store

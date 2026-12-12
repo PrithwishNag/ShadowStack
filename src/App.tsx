@@ -392,7 +392,8 @@ export default function App() {
     setSuiteFp("");
     setSelectedId(null);
     setTab("run");
-    setTimeout(() => flow.fitView({ ...FIT, duration: 400 }), 60);
+    // Nothing to fit on an empty diagram: reset to 100% so new services appear at normal size.
+    setTimeout(() => (s.arch.nodes.length ? flow.fitView({ ...FIT, duration: 400 }) : flow.setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 300 })), 60);
   }
 
   // ---- running --------------------------------------------------------------------
