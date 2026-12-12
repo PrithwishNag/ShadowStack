@@ -2,6 +2,10 @@
 
 **Draw an AWS architecture. Send data into it. Watch it flow.**
 
+![ShadowStack demo: run a web app, open a service, break and fix a drill, run the test suite](docs/demo.gif)
+
+<sub>45-second tour. Full-quality video: [docs/demo.mp4](docs/demo.mp4). How to give the demo yourself: [docs/DEMO.md](docs/DEMO.md).</sub>
+
 Architecture diagrams are pictures. ShadowStack's are runnable. Connect an SQS queue to a Lambda to an S3 bucket, drop a message on the queue, and watch it move: the Lambda's input event, its logs and return value, and the object that lands in the bucket.
 
 It's built for the behaviour that bites in production:
@@ -14,6 +18,21 @@ It's built for the behaviour that bites in production:
 - **Limits that bite.** 40 Lambda copies against a database that allows 10 connections; then add RDS Proxy.
 
 Everything runs **in your browser**. There's no AWS account, no backend and no API key, and nothing is deployed.
+
+## Try it in 60 seconds
+
+1. `npm install && npm run build && npm run preview`, then open http://127.0.0.1:4174.
+2. **Templates → Web app on containers**, then **Send & run**. Requests go through Cognito and the load balancer to ECS, which reads the cache and writes to RDS.
+3. Click **orders-service**. You see its handler code, every invocation with its input event, logs and output, and what it called.
+4. **Drills → Lambda burst exhausts database connections**, then **Send & run**. 50 inserts are refused. Click **Apply fix** (RDS Proxy), run it again, and every order is saved.
+5. **Test → Run all tests** scores the open diagram against 6 failure scenarios and tells you how to fix each one it fails.
+
+| | |
+|---|---|
+| ![A web app run with the ECS service open in the inspector](docs/screenshots/run.png) | ![A drill: a Lambda burst exhausts database connections](docs/screenshots/drill.png) |
+| **Run:** every service shows what happened to it, and the inspector shows code, events and logs. | **Drills:** a classic production bug, why it happens, and a one-click fix. |
+| ![The test suite failing a fan-out without dead-letter queues](docs/screenshots/test.png) | ![A Step Functions order workflow in the light theme](docs/screenshots/light.png) |
+| **Test:** 6 failure scenarios against your own diagram, with fixes. | **Light theme:** Step Functions retries, an alarm, SES emails. |
 
 ## Quick start
 
@@ -88,7 +107,6 @@ How it stays safe: the server talks over stdio (no network port) and never runs 
 | **DynamoDB** | Table with a partition key. `put` supports `ifNotExists` (a conditional write that throws `ConditionalCheckFailedException`). Connect a table to a Lambda to turn on its **stream**: INSERT / MODIFY records in order, with Kinesis-style blocking retries (3, then skipped). |
 | **SNS** | Fan-out: every subscribed queue or Lambda gets its own copy. |
 | **EventBridge** | A bus with one rule per target (Lambda, SQS, SNS, Step Functions, Kinesis, Firehose). Rules use event patterns: exact values, nested fields, `prefix`, `suffix`, `anything-but`, `numeric`, `exists` and `equals-ignore-case`; `{}` matches everything. Events that match no rule are counted; a non-JSON event is rejected (`MalformedDetail`). Lambda targets are async invokes, so failed events are dropped after 2 retries unless a queue sits in between. |
-
 | **EC2 / ECS Fargate** | Run your handler like a Lambda, but with fixed capacity: instances (tasks) × workers. Requests from an API, a load balancer or a queue wait when every worker is busy, up to 5× capacity, then get 503. Billed per hour in the cost estimate. |
 | **Load Balancer** | Round-robin across Lambda, EC2 and ECS targets; 502 when the target fails, 504 on timeout, 503 when overloaded. |
 | **Cognito** | A user pool in front of an API Gateway or load balancer. The request body must carry a user's `token` (a stand-in for the Authorization header); otherwise 401 and your code never runs. Handlers see `requestContext.authorizer.claims.username`. |
@@ -150,6 +168,10 @@ npm test   # engine, all 19 services, templates, drills (broken → fixed), cost
 ```
 
 *Not affiliated with or endorsed by Amazon Web Services. AWS service names are used descriptively.*
+
+## Recording the demo
+
+`docs/demo.gif`, `docs/demo.mp4` and `docs/screenshots/` are generated from the app itself. See [docs/DEMO.md](docs/DEMO.md#re-recording-the-gif-and-screenshots).
 
 ## License
 

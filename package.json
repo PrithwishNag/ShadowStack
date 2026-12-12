@@ -11,7 +11,9 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build:mcp": "vite build -c vite.mcp.config.ts"
+    "build:mcp": "vite build -c vite.mcp.config.ts",
+    "demo:record": "node scripts/record-demo.mjs",
+    "demo:screenshots": "node scripts/screenshots.mjs"
   },
   "devDependencies": {
     "@dagrejs/dagre": "^3.1.5",

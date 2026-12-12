@@ -1048,6 +1048,7 @@ export default function App() {
             }}
             fitView
             fitViewOptions={FIT}
+            minZoom={0.2}
             forceColorMode={theme}
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={["Backspace", "Delete"]}
