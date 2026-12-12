@@ -38,7 +38,7 @@ const parse = (t: string | null): Shared | null => {
 };
 
 /**
- * Two-way sync with a local folder that the Dryrun MCP server also uses. Uses the
+ * Two-way sync with a local folder that the ShadowStack MCP server also uses. Uses the
  * File System Access API, so there is no network traffic and the page CSP stays
  * at connect-src 'none'.
  */
@@ -54,7 +54,7 @@ export function useWorkspace(opts: { state: Shared; onRemote: (s: Shared) => voi
   async function connect() {
     setError(null);
     try {
-      const d = await window.showDirectoryPicker!({ id: "dryrun-ai", mode: "readwrite" });
+      const d = await window.showDirectoryPicker!({ id: "shadowstack-ai", mode: "readwrite" });
       const req = await readText(d, REQUEST_FILE);
       try {
         lastReq.current = req ? JSON.parse(req).id : null; // don't replay an old request

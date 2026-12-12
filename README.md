@@ -65,11 +65,11 @@ Every run ends with a monthly cost estimate: the run's requests, invocations, GB
 ShadowStack ships an MCP server, so an AI assistant can build, edit and run the diagram while you watch.
 
 ```bash
-npm run build          # also builds dist-mcp/dryrun-mcp.mjs
-claude mcp add dryrun -- node "$PWD/dist-mcp/dryrun-mcp.mjs"   # or add it to any MCP client
+npm run build          # also builds dist-mcp/shadowstack-mcp.mjs
+claude mcp add shadowstack -- node "$PWD/dist-mcp/shadowstack-mcp.mjs"   # or add it to any MCP client
 ```
 
-Then open ShadowStack in Chrome or Edge, click **File → Connect AI folder** and choose `~/Dryrun` (set `DRYRUN_WORKSPACE` to use another folder). Ask your assistant something like *"build an order pipeline with a DLQ, turn on 50% duplicate deliveries, run it and fix whatever breaks"*.
+Then open ShadowStack in Chrome or Edge, click **File → Connect AI folder** and choose `~/ShadowStack` (set `SHADOWSTACK_WORKSPACE` to use another folder). Ask your assistant something like *"build an order pipeline with a DLQ, turn on 50% duplicate deliveries, run it and fix whatever breaks"*.
 
 Tools: `get_guide`, `get_architecture`, `list_examples`, `load_example`, `new_architecture`, `add_service`, `update_service`, `remove_service`, `connect`, `disconnect`, `set_test_input`, `set_chaos`, `run`, `run_tests`, `add_test`, `list_tests`, `remove_test`.
 

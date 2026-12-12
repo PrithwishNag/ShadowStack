@@ -37,8 +37,11 @@ import { FlowEdgeView, ServiceIcon, ServiceNodeView, type FlowRFEdge, type Servi
 import { Inspector } from "./Inspector";
 import { decodeShare, encodeShare, isShared, type Shared } from "./share";
 
-const STORAGE_KEY = "dryrun.state.v1";
-const THEME_KEY = "dryrun.theme";
+const STORAGE_KEY = "shadowstack.state.v1";
+const THEME_KEY = "shadowstack.theme";
+// Keys from before the rename; read once so existing work isn't lost.
+const LEGACY_KEYS: Record<string, string> = { [STORAGE_KEY]: "dryrun.state.v1", [THEME_KEY]: "dryrun.theme" };
+const readKey = (k: string) => localStorage.getItem(k) ?? localStorage.getItem(LEGACY_KEYS[k]);
 type Theme = "dark" | "light";
 const THEME_COLORS: Record<Theme, { grid: string; edge: string; used: string; hot: string; mask: string }> = {
   dark: {
@@ -92,7 +95,7 @@ function fromTemplate(t: Template): Shared {
 
 function loadLocal(): Shared {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = readKey(STORAGE_KEY);
     if (raw) {
       const d = JSON.parse(raw);
       if (isShared(d)) return d;
@@ -114,7 +117,7 @@ export default function App() {
   const [editing, setEditing] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [theme, setTheme] = useState<Theme>(() => {
-    const t = localStorage.getItem(THEME_KEY);
+    const t = readKey(THEME_KEY);
     return t === "light" || t === "dark" ? t : matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   });
   const [moreOpen, setMoreOpen] = useState(false);
@@ -693,7 +696,7 @@ export default function App() {
   async function exportAs(kind: string) {
     try {
       if (kind === "json") {
-        download(new Blob([JSON.stringify({ v: 1, arch, injection, chaos, tests } satisfies Shared, null, 2)], { type: "application/json" }), `${baseName}.dryrun.json`);
+        download(new Blob([JSON.stringify({ v: 1, arch, injection, chaos, tests } satisfies Shared, null, 2)], { type: "application/json" }), `${baseName}.shadowstack.json`);
       } else if (kind === "svg") {
         download(new Blob([diagramSvg(arch, events)], { type: "image/svg+xml" }), `${baseName}.svg`);
       } else if (kind === "gif") {
@@ -816,7 +819,7 @@ export default function App() {
               },
               { label: "Diagram as SVG", onClick: () => void exportAs("svg") },
               {
-                label: "Architecture file (.dryrun.json)",
+                label: "Architecture file (.shadowstack.json)",
                 onClick: () => void exportAs("json"),
               },
               "separator",
@@ -832,7 +835,7 @@ export default function App() {
                     onClick: ws.connect,
                     disabled: !workspaceSupported(),
                     hint: workspaceSupported()
-                      ? "Let an AI assistant edit and run this diagram through the ShadowStack MCP server. Pick its workspace folder (~/Dryrun by default)."
+                      ? "Let an AI assistant edit and run this diagram through the ShadowStack MCP server. Pick its workspace folder (~/ShadowStack by default)."
                       : "Needs Chrome or Edge (File System Access API).",
                   },
             ]}

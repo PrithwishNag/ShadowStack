@@ -1,5 +1,5 @@
 {
-  "name": "dryrun",
+  "name": "shadowstack",
   "version": "0.1.0",
   "description": "Draw an AWS architecture, send data into it, and watch it flow. Runs entirely in your browser.",
   "type": "module",
@@ -30,6 +30,6 @@
     "zod": "^4.6.7"
   },
   "bin": {
-    "dryrun-mcp": "dist-mcp/dryrun-mcp.mjs"
+    "shadowstack-mcp": "dist-mcp/shadowstack-mcp.mjs"
   }
 }

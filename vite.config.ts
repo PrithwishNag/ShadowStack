@@ -12,7 +12,7 @@ const CSP =
   "style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 const cspMeta = (): Plugin => ({
-  name: "dryrun-csp",
+  name: "shadowstack-csp",
   apply: "build",
   transformIndexHtml: (html) => html.replace("<head>", `<head>\n    <meta http-equiv="Content-Security-Policy" content="${CSP}" />`),
 });

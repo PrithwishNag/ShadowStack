@@ -1,7 +1,7 @@
 /**
- * Dryrun MCP server (stdio). Lets an AI assistant build, edit and run a Dryrun
+ * ShadowStack MCP server (stdio). Lets an AI assistant build, edit and run a ShadowStack
  * architecture. It never executes Lambda code itself: edits go to a local
- * workspace folder, the Dryrun app (connected to the same folder) redraws them
+ * workspace folder, the ShadowStack app (connected to the same folder) redraws them
  * live, runs the simulation in its browser sandbox and writes the report back.
  *
  * No network listener: the transport is stdin/stdout.
@@ -38,7 +38,7 @@ import { DRILLS } from "../src/drills";
 import { ARCH_FILE, HEARTBEAT_FILE, HEARTBEAT_MS, REQUEST_FILE, RESULT_FILE, type RunResult, type WorkspaceState } from "../src/workspace";
 import { isShared } from "../src/share";
 
-const DIR = resolve(process.env.DRYRUN_WORKSPACE || join(homedir(), "Dryrun"));
+const DIR = resolve(process.env.SHADOWSTACK_WORKSPACE || join(homedir(), "ShadowStack"));
 mkdirSync(DIR, { recursive: true });
 
 // ---- workspace file ----------------------------------------------------------------
@@ -62,7 +62,7 @@ function readState(): WorkspaceState {
   } catch {
     /* fall through */
   }
-  throw new Error(`${p} is not a valid Dryrun file. Fix or delete it.`);
+  throw new Error(`${p} is not a valid ShadowStack file. Fix or delete it.`);
 }
 
 function writeJson(file: string, data: unknown) {
@@ -129,7 +129,7 @@ function mutate(change: string, fn: (s: WorkspaceState) => void) {
 
 // ---- server ------------------------------------------------------------------------
 
-const GUIDE = `Dryrun simulates a small AWS serverless architecture in the user's browser and animates data flowing through it.
+const GUIDE = `ShadowStack simulates a small AWS serverless architecture in the user's browser and animates data flowing through it.
 
 Services: ${SERVICE_TYPES.map((t) => `${t} (${SERVICE_META[t].label})`).join(", ")}.
 
@@ -163,16 +163,16 @@ Testing:
 Test input: set_test_input picks the entry service (apigw, sqs, sns, s3 or lambda) and a payload template where {{i}} is the message number and {{uuid}} a random id.
 Chaos: duplicatePct (at-least-once duplicates), errorPct / timeoutPct (Lambda failures), concurrencyCap, seed (same seed = same run).
 
-Workflow: build or edit the architecture, set the test input, then call run. Call run_tests to check resilience (duplicates, poison message, flaky and slow dependencies, traffic spike) and fix what fails. The run happens in the user's open Dryrun tab (connected to the workspace folder) and returns a report: per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items and a cost estimate. Use it to find and fix bugs, then run again.`;
+Workflow: build or edit the architecture, set the test input, then call run. Call run_tests to check resilience (duplicates, poison message, flaky and slow dependencies, traffic spike) and fix what fails. The run happens in the user's open ShadowStack tab (connected to the workspace folder) and returns a report: per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items and a cost estimate. Use it to find and fix bugs, then run again.`;
 
 const server = new McpServer(
-  { name: "dryrun", version: "0.1.0" },
+  { name: "shadowstack", version: "0.1.0" },
   {
-    instructions: `Build and test AWS serverless architectures in Dryrun, a browser simulator. Call get_guide first for the connection rules, the Lambda ctx API and event shapes. Workspace folder: ${DIR}`,
+    instructions: `Build and test AWS serverless architectures in ShadowStack, a browser simulator. Call get_guide first for the connection rules, the Lambda ctx API and event shapes. Workspace folder: ${DIR}`,
   },
 );
 
-server.registerTool("get_guide", { title: "How Dryrun works", description: "Connection rules, the Lambda handler ctx API, event shapes and the build → run → fix workflow. Read this before building.", annotations: { readOnlyHint: true } }, async () => text(GUIDE));
+server.registerTool("get_guide", { title: "How ShadowStack works", description: "Connection rules, the Lambda handler ctx API, event shapes and the build → run → fix workflow. Read this before building.", annotations: { readOnlyHint: true } }, async () => text(GUIDE));
 
 server.registerTool(
   "get_architecture",
@@ -379,7 +379,7 @@ server.registerTool(
   {
     title: "Run the simulation",
     description:
-      "Send the test input through the architecture in the user's Dryrun tab and return a report (per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items, cost). The user watches it animate. Requires the Dryrun app to be open and connected to the workspace folder.",
+      "Send the test input through the architecture in the user's ShadowStack tab and return a report (per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items, cost). The user watches it animate. Requires the ShadowStack app to be open and connected to the workspace folder.",
     inputSchema: { timeoutSec: z.number().min(5).max(180).optional() },
     annotations: { readOnlyHint: true },
   },
@@ -398,7 +398,7 @@ async function request(kind: "run" | "tests", timeoutSec: number, pick: (r: RunR
   }
   const hb = join(DIR, HEARTBEAT_FILE);
   if (!existsSync(hb) || Date.now() - statSync(hb).mtimeMs > HEARTBEAT_MS * 4)
-    return fail(`The Dryrun app isn't connected. Ask the user to open Dryrun, click "Connect AI folder" and choose ${DIR}.`);
+    return fail(`The ShadowStack app isn't connected. Ask the user to open ShadowStack, click "Connect AI folder" and choose ${DIR}.`);
 
   const id = randomUUID();
   writeJson(REQUEST_FILE, { id, at: new Date().toISOString(), kind, ...(only ? { only } : {}) });
@@ -414,7 +414,7 @@ async function request(kind: "run" | "tests", timeoutSec: number, pick: (r: RunR
       /* not written yet */
     }
   }
-  return fail(`No result after ${timeoutSec}s. Is the Dryrun tab still open and connected to ${DIR}?`);
+  return fail(`No result after ${timeoutSec}s. Is the ShadowStack tab still open and connected to ${DIR}?`);
 }
 
 server.registerTool(
@@ -422,7 +422,7 @@ server.registerTool(
   {
     title: "Run the resilience test suite",
     description:
-      "Run the custom tests saved with the diagram plus 6 generic failure scenarios against the architecture in the user's Dryrun tab: happy path, duplicate deliveries, a poison message, a flaky dependency, a slow dependency and a traffic spike. Returns a score and, for each failing test, findings and fix hints. Use it to harden the design: fix, then run again.",
+      "Run the custom tests saved with the diagram plus 6 generic failure scenarios against the architecture in the user's ShadowStack tab: happy path, duplicate deliveries, a poison message, a flaky dependency, a slow dependency and a traffic spike. Returns a score and, for each failing test, findings and fix hints. Use it to harden the design: fix, then run again.",
     inputSchema: {
       only: z.string().optional().describe('Run just one test: a built-in id (baseline, duplicates, poison, flaky, slow, spike) or a custom test id'),
       timeoutSec: z.number().min(10).max(300).optional(),
@@ -510,4 +510,4 @@ server.registerTool(
 );
 
 await server.connect(new StdioServerTransport());
-console.error(`dryrun MCP server ready; workspace ${DIR}`);
+console.error(`shadowstack MCP server ready; workspace ${DIR}`);

@@ -3,12 +3,12 @@ import type { RunReport } from "./report";
 
 /**
  * The MCP server and the browser app share a local folder; no network is involved.
- *   architecture.dryrun.json  both sides read and write it (last writer wins)
+ *   architecture.shadowstack.json  both sides read and write it (last writer wins)
  *   run-request.json          the MCP server asks the app to run
  *   run-result.json           the app answers with a RunReport
  * Lambda code only ever runs in the browser sandbox, never in the MCP server.
  */
-export const ARCH_FILE = "architecture.dryrun.json";
+export const ARCH_FILE = "architecture.shadowstack.json";
 export const REQUEST_FILE = "run-request.json";
 export const RESULT_FILE = "run-result.json";
 
