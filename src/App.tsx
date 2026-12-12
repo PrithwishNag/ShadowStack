@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Background, BackgroundVariant, Controls, MarkerType, MiniMap, ReactFlow, useReactFlow, type Connection, type EdgeChangeset, type NodeChangeset } from "@xyflow/react";
+import { Background, BackgroundVariant, Controls, MarkerType, MiniMap, Panel, ReactFlow, useReactFlow, type Connection, type EdgeChangeset, type NodeChangeset } from "@xyflow/react";
 import {
   connectionLabel,
   NO_CHAOS,
@@ -66,6 +66,8 @@ const THEME_COLORS: Record<Theme, { grid: string; edge: string; used: string; ho
 const COMING_SOON = ["Route 53", "CloudFront", "VPC and subnets", "AppSync", "MSK (Kafka)", "OpenSearch", "Glue and Athena"];
 const nodeTypes = { service: ServiceNodeView };
 const edgeTypes = { flow: FlowEdgeView };
+/** Margins when fitting the diagram to the screen (React Flow 13 reads a plain number as pixels). The top leaves room for the Tidy up button. */
+const FIT = { padding: { top: "72px", right: "48px", bottom: "48px", left: "48px" } } as const;
 const HOT_MS = 260;
 const SPEEDS = [0.5, 1, 2, 3, 5, 10, 30, 100];
 const TEST_PLAY_MS = 4500; // each test's replay is sped up to fit about this long
@@ -175,7 +177,9 @@ export default function App() {
   const [notice, setNotice] = useState<{
     kind: "error" | "info" | "warn";
     text: string;
+    action?: { label: string; run: () => void };
   } | null>(null);
+  const tidyFrame = useRef<number | null>(null);
 
   const [events, setEvents] = useState<SimEvent[]>([]);
   const [cursor, setCursor] = useState<number | null>(null);
@@ -388,7 +392,7 @@ export default function App() {
     setSuiteFp("");
     setSelectedId(null);
     setTab("run");
-    setTimeout(() => flow.fitView({ padding: 0.2, duration: 400 }), 60);
+    setTimeout(() => flow.fitView({ ...FIT, duration: 400 }), 60);
   }
 
   // ---- running --------------------------------------------------------------------
@@ -439,6 +443,46 @@ export default function App() {
     }
   }
 
+  // ---- Tidy up: re-lay out the diagram, gliding each service to its new place ---------
+  const moveTo = (targets: Map<string, { x: number; y: number }>, then?: () => void) => {
+    if (tidyFrame.current !== null) cancelAnimationFrame(tidyFrame.current);
+    const from = new Map(arch.nodes.map((n) => [n.id, n.position ?? { x: 0, y: 0 }]));
+    const start = performance.now();
+    const step = (now: number) => {
+      const k = Math.min(1, (now - start) / 450);
+      const e = 1 - (1 - k) ** 3;
+      setArch((a) => ({
+        ...a,
+        nodes: a.nodes.map((n) => {
+          const p0 = from.get(n.id);
+          const p1 = targets.get(n.id);
+          return p0 && p1 ? { ...n, position: { x: p0.x + (p1.x - p0.x) * e, y: p0.y + (p1.y - p0.y) * e } } : n;
+        }),
+      }));
+      if (k < 1) tidyFrame.current = requestAnimationFrame(step);
+      else {
+        tidyFrame.current = null;
+        then?.();
+      }
+    };
+    tidyFrame.current = requestAnimationFrame(step);
+  };
+
+  function tidyUp() {
+    if (!arch.nodes.length) return;
+    const before = new Map(arch.nodes.map((n) => [n.id, n.position ?? { x: 0, y: 0 }]));
+    const after = new Map(autoLayout(arch).nodes.map((n) => [n.id, n.position!]));
+    const fit = () => setTimeout(() => flow.fitView({ ...FIT, duration: 400 }), 60);
+    const moved = [...after].some(([id, p]) => Math.abs(p.x - before.get(id)!.x) > 1 || Math.abs(p.y - before.get(id)!.y) > 1);
+    if (!moved) {
+      fit();
+      setNotice({ kind: "info", text: "The diagram is already tidy." });
+      return;
+    }
+    moveTo(after, fit);
+    setNotice({ kind: "info", text: "Tidied up the diagram.", action: { label: "Undo", run: () => moveTo(before, fit) } });
+  }
+
   // ---- AI folder (MCP server) -------------------------------------------------------
   const shared = useMemo<Shared>(() => ({ v: 1, arch, injection, chaos, tests }), [arch, injection, chaos, tests]);
   const ws = useWorkspace({
@@ -461,7 +505,7 @@ export default function App() {
       const d = DRILLS.find((x) => x.arch.name === s.arch.name);
       setDrill((cur) => (d ? (cur?.id === d.id ? cur : { id: d.id, fixed: false }) : null));
       setNotice({ kind: "info", text: "The AI updated the architecture." });
-      setTimeout(() => flow.fitView({ padding: 0.2, duration: 400 }), 80);
+      setTimeout(() => flow.fitView({ ...FIT, duration: 400 }), 80);
     },
     onRunRequest: (id, kind, only) => setPendingRun({ id, kind, only }),
   });
@@ -778,7 +822,7 @@ export default function App() {
     setEvents([]);
     setArch((a) => autoLayout(drillDef.fix.apply(structuredClone(a))));
     setDrill({ id: drillDef.id, fixed: true });
-    setTimeout(() => flow.fitView({ padding: 0.2, duration: 400 }), 60);
+    setTimeout(() => flow.fitView({ ...FIT, duration: 400 }), 60);
   }
 
   const drillDef = DRILLS.find((d) => d.id === drill?.id);
@@ -884,16 +928,13 @@ export default function App() {
               },
               "separator",
               {
-                label: "Auto-arrange layout",
-                hint: "Re-lays out the diagram left to right",
-                onClick: () => {
-                  setArch((a) => autoLayout(a));
-                  setTimeout(() => flow.fitView({ padding: 0.2, duration: 400 }), 60);
-                },
+                label: "Tidy up diagram",
+                hint: "Re-arranges services left to right, aligned to the grid",
+                onClick: tidyUp,
               },
               {
                 label: "Fit to screen",
-                onClick: () => flow.fitView({ padding: 0.2, duration: 400 }),
+                onClick: () => flow.fitView({ ...FIT, duration: 400 }),
               },
             ]}
           />
@@ -911,6 +952,18 @@ export default function App() {
       {notice ? (
         <div className={`dr-notice ${notice.kind}`} onClick={() => setNotice(null)}>
           {notice.text}
+          {notice.action ? (
+            <button
+              className="dr-notice-action"
+              onClick={(e) => {
+                e.stopPropagation();
+                notice.action!.run();
+                setNotice(null);
+              }}
+            >
+              {notice.action.label}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -986,13 +1039,28 @@ export default function App() {
               setTab("run");
             }}
             fitView
-            fitViewOptions={{ padding: 0.2 }}
+            fitViewOptions={FIT}
             forceColorMode={theme}
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={["Backspace", "Delete"]}
           >
             <Background variant={BackgroundVariant.Cross} gap={28} size={7} color={colors.grid} />
             <Controls showInteractive={false} />
+            {arch.nodes.length > 1 ? (
+              <Panel position="top-right">
+                <button className="dr-tidy" onClick={tidyUp} title="Re-arrange services left to right, aligned to the grid">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="6" height="5" rx="1.2" />
+                    <rect x="15" y="4" width="6" height="5" rx="1.2" />
+                    <rect x="15" y="15" width="6" height="5" rx="1.2" />
+                    <path d="M9 6.5h6" />
+                    <path d="M12 6.5v11h3" />
+                    <path d="M3 13.5h4M3 17.5h6" />
+                  </svg>
+                  Tidy up
+                </button>
+              </Panel>
+            ) : null}
             <MiniMap pannable zoomable nodeColor={(n) => SERVICE_META[(n.data as { node: ServiceNode }).node.type].color} maskColor={colors.mask} />
           </ReactFlow>
           {!arch.nodes.length ? (

@@ -412,3 +412,8 @@ label.dr-check input { width: auto; margin: 0; accent-color: var(--accent); }
 .dr-kv { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; margin-bottom: 6px; align-items: center; }
 .dr-keys { font-family: var(--mono, ui-monospace, monospace); font-size: 12px; word-break: break-all; }
 .dr-alarm-on { color: var(--err, #e5484d); font-weight: 600; }
+
+/* Tidy up */
+button.dr-tidy { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; font-size: 13px; font-weight: 500; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px var(--shadow); }
+button.dr-tidy:hover { background: var(--panel-2); }
+button.dr-notice-action { margin-left: 10px; padding: 2px 10px; font-size: 12.5px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: 6px; }

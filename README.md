@@ -24,7 +24,7 @@ npm run dev        # http://127.0.0.1:5174
 npm run build && npm run preview   # http://127.0.0.1:4174
 ```
 
-Pick a starting point from **Templates**, click **Send & run**, then click any service to inspect it. **File** has new/import/export, share links and the AI folder; **View** has the light and dark themes, auto-arrange and fit to screen. The palette's **More** button has the other 13 services, grouped by category, and lists the ones that aren't simulated yet.
+Pick a starting point from **Templates**, click **Send & run**, then click any service to inspect it. **File** has new/import/export, share links and the AI folder; **View** has the light and dark themes and fit to screen. **Tidy up** (top right of the canvas, or View → Tidy up diagram) re-arranges a messy diagram left to right, aligned to the grid, with unconnected services in a row underneath; **Undo** puts everything back. The palette's **More** button has the other 13 services, grouped by category, and lists the ones that aren't simulated yet.
 
 ## Test suite
 
