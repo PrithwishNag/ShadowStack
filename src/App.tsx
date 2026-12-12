@@ -137,7 +137,7 @@ export default function App() {
   const [injection, setInjection] = useState<Injection>(initial.injection);
   const [chaos, setChaos] = useState<Chaos>(initial.chaos);
   const [tests, setTests] = useState<CustomTest[]>(initial.tests ?? []);
-  /** The custom test being written or edited in the Test it tab: "new", a custom test id, or null. */
+  /** The custom test being written or edited in the Test tab: "new", a custom test id, or null. */
   const [editing, setEditing] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [theme, setTheme] = useState<Theme>(() => {
@@ -155,7 +155,7 @@ export default function App() {
 
   const [rfNodes, setRfNodes] = useState<ServiceRFNode[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [tab, setTab] = useState<"run" | "drills" | "service">("run");
+  const [tab, setTab] = useState<"run" | "tests" | "drills" | "service">("run");
   const [drill, setDrill] = useState<{ id: string; fixed: boolean } | null>(null);
   const [perDay, setPerDay] = useState(100_000);
   const [pendingRun, setPendingRun] = useState<{
@@ -544,7 +544,7 @@ export default function App() {
       });
     }
     setSuiteRunning(onlyId ?? "all");
-    setTab("drills");
+    setTab("tests");
     setSelectedId(null);
     if (requestId) setNotice({ kind: "info", text: "The AI started the tests." });
     if (onlyId) setSuiteResults(({ [onlyId]: _drop, ...rest }) => rest);
@@ -805,6 +805,9 @@ export default function App() {
   }
 
   function startDrill(d: Drill) {
+    // Only ask when the canvas holds the user's own work (not a template or another drill).
+    const own = arch.nodes.length > 0 && !DRILLS.some((x) => x.arch.name === arch.name) && !TEMPLATES.some((t) => t.arch.name === arch.name);
+    if (own && !confirm(`Start the drill "${d.title}"? It replaces your current diagram (export it first to keep a copy).`)) return;
     load(
       {
         v: 1,
@@ -1079,10 +1082,16 @@ export default function App() {
         <aside className="dr-side">
           <div className="dr-tabs">
             <button className={activeTab === "run" ? "on" : ""} onClick={() => setTab("run")}>
+              <TabIcon name="run" />
               Run
             </button>
+            <button className={activeTab === "tests" ? "on" : ""} onClick={() => setTab("tests")}>
+              <TabIcon name="tests" />
+              Test
+            </button>
             <button className={activeTab === "drills" ? "on" : ""} onClick={() => setTab("drills")}>
-              Test it
+              <TabIcon name="drills" />
+              Drills
             </button>
             {selected ? (
               <div className={`dr-tab-service ${activeTab === "service" ? "on" : ""}`} onClick={() => setTab("service")} title={`${SERVICE_META[selected.type].label}: ${selected.name}`}>
@@ -1125,7 +1134,7 @@ export default function App() {
                 .map((e) => arch.nodes.find((n) => n.id === e.source)!)
                 .filter(Boolean)}
             />
-          ) : activeTab === "drills" && editing ? (
+          ) : activeTab === "tests" && editing ? (
             <div className="dr-panel">
               <TestEditor
                 key={editing}
@@ -1142,6 +1151,24 @@ export default function App() {
               />
             </div>
           ) : activeTab === "drills" ? (
+            <div className="dr-panel">
+              <p className="dr-hint dr-drills-intro">
+                Each drill is a small architecture with a classic production bug. Start one, run it and watch it break, read why, then apply the fix and run it again. Starting a drill replaces the diagram on the canvas.
+              </p>
+              {DRILLS.map((d) => (
+                <div key={d.id} className={`dr-drill-card ${drill?.id === d.id ? "on" : ""}`}>
+                  <div className="dr-grow-wrap">
+                    <b>{d.title}</b>
+                    <div className="dr-muted">{d.symptom}</div>
+                    {drill?.id === d.id ? <div className="dr-drill-loaded">{drill.fixed ? "Fix applied." : "Loaded."} Follow it in the Run tab.</div> : null}
+                  </div>
+                  <button className="ghost" onClick={() => startDrill(d)}>
+                    {drill?.id === d.id ? "Restart" : "Start"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : activeTab === "tests" ? (
             <div className="dr-panel">
               <SuitePanel
                 onNewCustom={() => setEditing("new")}
@@ -1160,19 +1187,6 @@ export default function App() {
                 onRunOne={(id) => void runTests(id)}
                 onWatch={watchTest}
               />
-              <h4>Drills</h4>
-              <p className="dr-hint">Each drill is a small architecture with a classic production bug. Run it, watch it break, read why, then apply the fix and run it again.</p>
-              {DRILLS.map((d) => (
-                <div key={d.id} className={`dr-drill-card ${drill?.id === d.id ? "on" : ""}`}>
-                  <div className="dr-grow-wrap">
-                    <b>{d.title}</b>
-                    <div className="dr-muted">{d.symptom}</div>
-                  </div>
-                  <button className="ghost" onClick={() => startDrill(d)}>
-                    {drill?.id === d.id ? "Restart" : "Start"}
-                  </button>
-                </div>
-              ))}
             </div>
           ) : (
             <div className="dr-panel">
@@ -1467,5 +1481,33 @@ function Stat({ k, v, tone = "" }: { k: string; v: number; tone?: string }) {
       <b>{v}</b>
       <span>{k}</span>
     </div>
+  );
+}
+
+/** Line icons for the side-panel tabs (no emojis). */
+function TabIcon({ name }: { name: "run" | "tests" | "drills" }) {
+  const paths = {
+    // Play
+    run: <path d="M7 4.5v15l12-7.5Z" />,
+    // A shield with a check: does the design hold up?
+    tests: (
+      <>
+        <path d="M12 3 4.5 6v5.5c0 4.6 3.2 8 7.5 9.5 4.3-1.5 7.5-4.9 7.5-9.5V6Z" />
+        <path d="m8.5 12 2.5 2.5 4.5-5" />
+      </>
+    ),
+    // A target: practice on a known bug
+    drills: (
+      <>
+        <circle cx="12" cy="12" r="8.5" />
+        <circle cx="12" cy="12" r="4.5" />
+        <circle cx="12" cy="12" r="0.8" fill="currentColor" />
+      </>
+    ),
+  };
+  return (
+    <svg className="dr-tab-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {paths[name]}
+    </svg>
   );
 }

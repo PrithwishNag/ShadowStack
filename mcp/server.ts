@@ -187,7 +187,7 @@ SNS → SQS delivery is raw: the queue message body is the published message. Ev
 
 Testing:
 - run_tests runs the built-in resilience suite (${SUITE.map((t) => t.title.toLowerCase()).join(", ")}) plus every custom test saved with the diagram.
-- add_test saves a custom test: optional input overrides, chaos, faults and checks. The user sees it at the top of the Test it tab.
+- add_test saves a custom test: optional input overrides, chaos, faults and checks. The user sees it at the top of the Test tab.
   Faults: { service, kind: ${FAULT_KINDS.join(" | ")}, fromMs?, toMs?, pct?, match?, factor? }. Lambda / EC2 / ECS: error, timeout or slow. Services your code calls (S3, DynamoDB, SQS, SNS, EventBridge, Step Functions, Kinesis, Firehose, SES, RDS, ElastiCache, Secrets Manager): unavailable (calls to it throw ServiceUnavailable). No faults on apigw, alb, cognito or cloudwatch. match = only when the event or request JSON contains that text.
   Checks: { metric: ${CHECK_METRICS.join(" | ")}, service?, keyPrefix?, status? ("2xx", "4xx", "5xx", "429"), op: ${CHECK_OPS.join(" ")}, value: number | "inputs" }. By default the run must also settle (mustSettle: false to allow endless retries).
 
@@ -550,7 +550,7 @@ server.registerTool(
   {
     title: "Add a custom test",
     description:
-      "Save a custom test with the diagram (replaces a test with the same id). It appears at the top of the user's Test it tab and runs with run_tests. Describe the scenario with input overrides, chaos and faults, and say what must be true afterwards with checks. See get_guide for faults and checks.",
+      "Save a custom test with the diagram (replaces a test with the same id). It appears at the top of the user's Test tab and runs with run_tests. Describe the scenario with input overrides, chaos and faults, and say what must be true afterwards with checks. See get_guide for faults and checks.",
     inputSchema: {
       id: z.string().regex(/^[a-z0-9-]+$/).describe("kebab-case id"),
       title: z.string().min(1),

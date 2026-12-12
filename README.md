@@ -28,7 +28,7 @@ Pick a starting point from **Templates**, click **Send & run**, then click any s
 
 ## Test suite
 
-**Test it → Run all tests** runs 6 failure scenarios against *your* diagram and test input and scores how many it survives:
+**Test → Run all tests** runs 6 failure scenarios against *your* diagram and test input and scores how many it survives:
 
 | Test | What it does | Fails when |
 |---|---|---|
@@ -41,7 +41,7 @@ Pick a starting point from **Templates**, click **Send & run**, then click any s
 
 ### Custom tests
 
-Custom tests sit at the top of the **Test it** tab. Write one with **New test** (pick faults under *When* and checks under *Then*), or let your AI assistant add one through the MCP tool `add_test` (`list_tests` / `remove_test` list and delete them). Either can edit them afterwards. Tests are saved with the diagram, so share links and exports include them. A custom test is declarative, with no code:
+Custom tests sit at the top of the **Test** tab. Write one with **New test** (pick faults under *When* and checks under *Then*), or let your AI assistant add one through the MCP tool `add_test` (`list_tests` / `remove_test` list and delete them). Either can edit them afterwards. Tests are saved with the diagram, so share links and exports include them. A custom test is declarative, with no code:
 
 - **Setup:** input overrides (target, payload, count, interval), chaos percentages, and **faults** on named services: a Lambda, EC2 or ECS service that fails, times out or runs N× slower, or a service your code calls (S3, DynamoDB, SQS, RDS, ElastiCache…) that is unavailable. Each fault can be limited to a time window, a percentage of calls, or payloads containing some text.
 - **Checks:** what must be true afterwards, e.g. `items in invoices == number of inputs`, `lost == 0`, `api_responses with status 5xx == 0`. The metrics are objects, items, messages_left, dlq, invocations, failures, api_responses, lost, published and rejected_writes.
@@ -52,7 +52,7 @@ Each result says what broke, where, and how to fix it. **Run this one** reruns a
 
 ## Drills
 
-The **Test it** tab also has 10 drills, each a small architecture with a classic production bug: duplicate deliveries, a visibility timeout shorter than the Lambda, one bad record failing a whole batch, a poison message with no DLQ, a traffic spike on a synchronous API, async events silently dropped, an S3 trigger that writes to its own bucket, a Lambda burst exhausting database connections, a poison record blocking a Kinesis shard, and fixed servers overwhelmed by a spike. Run it, watch it break, read why, click **Apply fix**, run it again.
+The **Drills** tab has 10 drills, each a small architecture with a classic production bug: duplicate deliveries, a visibility timeout shorter than the Lambda, one bad record failing a whole batch, a poison message with no DLQ, a traffic spike on a synchronous API, async events silently dropped, an S3 trigger that writes to its own bucket, a Lambda burst exhausting database connections, a poison record blocking a Kinesis shard, and fixed servers overwhelmed by a spike. Run it, watch it break, read why, click **Apply fix**, run it again.
 
 ## Cost estimate
 
