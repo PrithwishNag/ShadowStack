@@ -90,6 +90,7 @@ function describe(s: WorkspaceState) {
   const byId = new Map(s.arch.nodes.map((n) => [n.id, n]));
   return {
     name: s.arch.name,
+    description: s.arch.description ?? "",
     services: s.arch.nodes.map((n) => ({
       name: n.name,
       type: n.type,
@@ -163,7 +164,7 @@ Testing:
 Test input: set_test_input picks the entry service (apigw, sqs, sns, s3 or lambda) and a payload template where {{i}} is the message number and {{uuid}} a random id.
 Chaos: duplicatePct (at-least-once duplicates), errorPct / timeoutPct (Lambda failures), concurrencyCap, seed (same seed = same run).
 
-Workflow: build or edit the architecture, set the test input, then call run. Call run_tests to check resilience (duplicates, poison message, flaky and slow dependencies, traffic spike) and fix what fails. The run happens in the user's open ShadowStack tab (connected to the workspace folder) and returns a report: per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items and a cost estimate. Use it to find and fix bugs, then run again.`;
+Workflow: build or edit the architecture, give it a short description with set_description, set the test input, then call run. Call run_tests to check resilience (duplicates, poison message, flaky and slow dependencies, traffic spike) and fix what fails. The run happens in the user's open ShadowStack tab (connected to the workspace folder) and returns a report: per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items and a cost estimate. Use it to find and fix bugs, then run again.`;
 
 const server = new McpServer(
   { name: "shadowstack", version: "0.1.0" },
@@ -204,7 +205,7 @@ server.registerTool(
     const d = DRILLS.find((x) => x.id === id);
     if (!t && !d) return fail(`Unknown id "${id}". Call list_examples.`);
     return mutate(`loaded ${t ? "template" : "drill"} ${id}`, (s) => {
-      if (t) Object.assign(s, { arch: structuredClone(t.arch), injection: { ...t.injection }, chaos: templateChaos(t), tests: [] });
+      if (t) Object.assign(s, { arch: { ...structuredClone(t.arch), description: t.blurb }, injection: { ...t.injection }, chaos: templateChaos(t), tests: [] });
       else if (d) Object.assign(s, { arch: structuredClone(d.arch), injection: { ...d.injection }, chaos: { ...NO_CHAOS, ...d.chaos }, tests: [] });
     });
   },
@@ -212,8 +213,30 @@ server.registerTool(
 
 server.registerTool(
   "new_architecture",
-  { title: "Start a new architecture", description: "Clear everything and start an empty architecture with this name.", inputSchema: { name: z.string().min(1) }, annotations: { destructiveHint: true } },
-  async ({ name }) => mutate(`new architecture "${name}"`, (s) => Object.assign(s, blank(name))),
+  {
+    title: "Start a new architecture",
+    description: "Clear everything and start an empty architecture with this name and, optionally, a short description.",
+    inputSchema: { name: z.string().min(1), description: z.string().max(600).optional() },
+    annotations: { destructiveHint: true },
+  },
+  async ({ name, description }) =>
+    mutate(`new architecture "${name}"`, (s) => {
+      Object.assign(s, blank(name));
+      if (description) s.arch.description = description;
+    }),
+);
+
+server.registerTool(
+  "set_description",
+  {
+    title: "Set the description",
+    description: "Set the short description shown at the top of the user's Run tab: what the architecture does and what to watch for when it runs (1-3 sentences). An empty string removes it.",
+    inputSchema: { description: z.string().max(600) },
+  },
+  async ({ description }) =>
+    mutate("updated the description", (s) => {
+      s.arch.description = description.trim() || undefined;
+    }),
 );
 
 const lambdaShape = z

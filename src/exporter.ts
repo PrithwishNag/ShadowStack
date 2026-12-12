@@ -12,7 +12,13 @@ import { logoSvg } from "./Logo";
  * the browser; nothing is uploaded.
  */
 
-const C = { bg: "#0b0d13", panel: "#11141c", panel2: "#171b26", line: "#252a3a", text: "#e7e9f1", muted: "#8a90a7", accent: "#7c8cff", hot: "#ffb547", ok: "#45d19a", warn: "#ffb547", err: "#ff6b81", edge: "#4a4f63" };
+const PALETTES = {
+  dark: { bg: "#0b0d13", panel: "#11141c", panel2: "#171b26", line: "#252a3a", text: "#e7e9f1", muted: "#8a90a7", accent: "#7c8cff", hot: "#ffb547", ok: "#45d19a", warn: "#ffb547", err: "#ff6b81", edge: "#4a4f63", soft: "#c9cde0" },
+  light: { bg: "#f4f5f8", panel: "#ffffff", panel2: "#f0f2f7", line: "#d9dce6", text: "#1b1f2b", muted: "#646b82", accent: "#4b5fe0", hot: "#d9820a", ok: "#138a5e", warn: "#b26a00", err: "#d0334d", edge: "#a4aabb", soft: "#3a4054" },
+};
+export type ExportTheme = keyof typeof PALETTES;
+/** The palette of the export in progress (set by diagramSvg / replayGif). */
+let C: (typeof PALETTES)["dark"] = PALETTES.dark;
 const FONT = "Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif";
 const NH = 80; // drawn node height
 const PAD = 40;
@@ -104,6 +110,7 @@ function frameSvg(arch: Architecture, g: Geometry, o: FrameOptions): string {
     `<rect width="100%" height="100%" fill="${C.bg}"/>`,
     `<text x="${PAD}" y="38" fill="${C.text}" font-size="20" font-weight="800">${esc(trunc(arch.name, 60))}</text>`,
     `<text x="${g.width - PAD}" y="38" fill="${C.muted}" font-size="14" text-anchor="end">${esc(o.caption ?? "")}</text>`,
+    arch.description ? `<text x="${PAD}" y="60" fill="${C.muted}" font-size="13">${esc(trunc(arch.description.replace(/\s+/g, " "), Math.max(40, Math.floor((g.width - PAD * 2) / 6.8))))}</text>` : "",
   );
 
   for (const e of g.edges) {
@@ -127,7 +134,7 @@ function frameSvg(arch: Architecture, g: Geometry, o: FrameOptions): string {
     const meta = SERVICE_META[n.type];
     const active = o.active?.has(n.id);
     const sum = nodeSummary(n.type, view.nodes[n.id]);
-    const tone = sum?.tone === "error" ? C.err : sum?.tone === "warn" ? C.warn : sum?.tone === "ok" ? C.ok : "#c9cde0";
+    const tone = sum?.tone === "error" ? C.err : sum?.tone === "warn" ? C.warn : sum?.tone === "ok" ? C.ok : C.soft;
     parts.push(
       active ? `<rect x="${p.x - 4}" y="${p.y - 4}" width="${NODE_W + 8}" height="${NH + 8}" rx="15" fill="none" stroke="${C.hot}" stroke-opacity="0.35" stroke-width="5"/>` : "",
       `<rect x="${p.x}" y="${p.y}" width="${NODE_W}" height="${NH}" rx="12" fill="${C.panel}" stroke="${active ? C.hot : C.line}" stroke-width="1.5"/>`,
@@ -162,7 +169,8 @@ function frameSvg(arch: Architecture, g: Geometry, o: FrameOptions): string {
 }
 
 /** The final (or empty) state of the diagram as a standalone SVG. */
-export function diagramSvg(arch: Architecture, events: SimEvent[]): string {
+export function diagramSvg(arch: Architecture, events: SimEvent[], theme: ExportTheme = "dark"): string {
+  C = PALETTES[theme];
   const names = Object.fromEntries(arch.nodes.map((n) => [n.id, n.name]));
   const view = reduce(events, events.length, names);
   const end = events.at(-1);
@@ -195,10 +203,12 @@ export interface GifOptions {
   fps?: number;
   maxSeconds?: number;
   maxWidth?: number;
+  theme?: ExportTheme;
   onProgress?: (fraction: number) => void;
 }
 
 export async function replayGif(arch: Architecture, events: SimEvent[], opts: GifOptions = {}): Promise<Blob> {
+  C = PALETTES[opts.theme ?? "dark"];
   const fps = opts.fps ?? 12;
   const maxSeconds = opts.maxSeconds ?? 30;
   const g = geometry(arch);

@@ -26,6 +26,7 @@ import { diagramSvg, replayGif } from "./exporter";
 import { SUITE, runSuite, type TestResult } from "./suite";
 import { SuitePanel } from "./SuitePanel";
 import { TestEditor } from "./TestEditor";
+import { Description } from "./Description";
 import { Menu, PauseIcon, PlayIcon } from "./Menu";
 import { Logo } from "./Logo";
 import { customId, runCustomTest } from "./customTests";
@@ -87,10 +88,17 @@ const NEW_NAME: Record<ServiceType, string> = {
 function fromTemplate(t: Template): Shared {
   return {
     v: 1,
-    arch: autoLayout(structuredClone(t.arch)),
+    arch: autoLayout({ ...structuredClone(t.arch), description: t.arch.description ?? t.blurb }),
     injection: { ...t.injection },
     chaos: templateChaos(t),
   };
+}
+
+/** Older saves and shared links have no description; templates get theirs back. */
+function withTemplateDescription(s: Shared): Shared {
+  if (s.arch.description !== undefined) return s;
+  const t = TEMPLATES.find((x) => x.arch.name === s.arch.name);
+  return t ? { ...s, arch: { ...s.arch, description: t.blurb } } : s;
 }
 
 function loadLocal(): Shared {
@@ -98,7 +106,7 @@ function loadLocal(): Shared {
     const raw = readKey(STORAGE_KEY);
     if (raw) {
       const d = JSON.parse(raw);
-      if (isShared(d)) return d;
+      if (isShared(d)) return withTemplateDescription(d);
     }
   } catch {
     /* ignore */
@@ -128,7 +136,6 @@ export default function App() {
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
   const colors = THEME_COLORS[theme];
-  const [blurb, setBlurb] = useState<string>(TEMPLATES.find((t) => t.arch.name === initial.arch.name)?.blurb ?? "");
 
   const [rfNodes, setRfNodes] = useState<ServiceRFNode[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -173,7 +180,7 @@ export default function App() {
           kind: "error",
           text: "That share link is invalid or damaged.",
         });
-      load(s, "");
+      load(withTemplateDescription(s));
       setNotice({
         kind: "warn",
         text: "Loaded from a shared link. Review the Lambda code before running it — it runs sandboxed in your browser with no network access.",
@@ -351,11 +358,10 @@ export default function App() {
         chaos: { ...NO_CHAOS },
         tests: [],
       },
-      "",
     );
   }
 
-  function load(s: Shared, templateBlurb: string) {
+  function load(s: Shared) {
     stopPlayback();
     setEditing(null);
     setEvents([]);
@@ -363,7 +369,6 @@ export default function App() {
     setInjection(s.injection);
     setChaos({ ...NO_CHAOS, ...s.chaos });
     setTests(s.tests ?? []);
-    setBlurb(templateBlurb);
     setDrill(null);
     setSuiteResults({});
     setSuiteFp("");
@@ -441,7 +446,6 @@ export default function App() {
       setTests(s.tests ?? []);
       const d = DRILLS.find((x) => x.arch.name === s.arch.name);
       setDrill((cur) => (d ? (cur?.id === d.id ? cur : { id: d.id, fixed: false }) : null));
-      setBlurb(TEMPLATES.find((t) => t.arch.name === s.arch.name)?.blurb ?? "");
       setNotice({ kind: "info", text: "The AI updated the architecture." });
       setTimeout(() => flow.fitView({ padding: 0.2, duration: 400 }), 80);
     },
@@ -698,7 +702,7 @@ export default function App() {
       if (kind === "json") {
         download(new Blob([JSON.stringify({ v: 1, arch, injection, chaos, tests } satisfies Shared, null, 2)], { type: "application/json" }), `${baseName}.shadowstack.json`);
       } else if (kind === "svg") {
-        download(new Blob([diagramSvg(arch, events)], { type: "image/svg+xml" }), `${baseName}.svg`);
+        download(new Blob([diagramSvg(arch, events, theme)], { type: "image/svg+xml" }), `${baseName}.svg`);
       } else if (kind === "gif") {
         if (problems.length || !arch.nodes.some((n) => n.id === injection.nodeId))
           return setNotice({
@@ -708,6 +712,7 @@ export default function App() {
         setExporting(0);
         const evs = await runEvents();
         const gif = await replayGif(arch, evs, {
+          theme,
           onProgress: (f) => setExporting(f),
         });
         download(gif, `${baseName}-replay.gif`);
@@ -731,7 +736,7 @@ export default function App() {
       try {
         const d = JSON.parse(txt);
         if (!isShared(d)) throw new Error("not a ShadowStack file");
-        load(d, "");
+        load(withTemplateDescription(d));
       } catch (err) {
         setNotice({
           kind: "error",
@@ -749,7 +754,6 @@ export default function App() {
         injection: { ...d.injection },
         chaos: { ...NO_CHAOS, ...d.chaos },
       },
-      "",
     );
     setDrill({ id: d.id, fixed: false });
   }
@@ -847,7 +851,7 @@ export default function App() {
               "separator" as const,
               ...TEMPLATES.map((t) => ({
                 label: t.title,
-                onClick: () => load(fromTemplate(t), t.blurb),
+                onClick: () => load(fromTemplate(t)),
               })),
             ]}
           />
@@ -1103,9 +1107,9 @@ export default function App() {
                     </>
                   ) : null}
                 </div>
-              ) : blurb ? (
-                <p className="dr-blurb">{blurb}</p>
-              ) : null}
+              ) : (
+                <Description value={arch.description ?? ""} onChange={(description) => setArch((a) => ({ ...a, description: description || undefined }))} />
+              )}
 
               <h4>Test input</h4>
               <label>Send to</label>

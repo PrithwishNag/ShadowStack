@@ -52,6 +52,8 @@ export interface Connection {
 
 export interface Architecture {
   name: string;
+  /** What the diagram does and what to watch for; shown at the top of the Run tab. */
+  description?: string;
   nodes: ServiceNode[];
   edges: Connection[];
 }
