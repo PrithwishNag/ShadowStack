@@ -92,7 +92,10 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 .dr-file { margin: 0; text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
 .dr-file input { display: none; }
 
-.dr-notice { flex: none; padding: 8px 14px; font-size: 13.5px; cursor: pointer; word-break: break-all; }
+.dr-notice { flex: none; display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 14px; font-size: 13.5px; }
+.dr-notice-text { min-width: 0; overflow-wrap: anywhere; }
+button.dr-notice-close { margin-left: auto; flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; background: transparent; color: inherit; border: 0; border-radius: 6px; opacity: 0.75; }
+button.dr-notice-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 14%, transparent); }
 .dr-notice.error { background: var(--err-bg); color: var(--err-fg); }
 .dr-notice.info { background: var(--info-bg); color: var(--info-fg); }
 .dr-notice.warn { background: var(--warn-bg); color: var(--warn-fg); }
@@ -416,4 +419,4 @@ label.dr-check input { width: auto; margin: 0; accent-color: var(--accent); }
 /* Tidy up */
 button.dr-tidy { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; font-size: 13px; font-weight: 500; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px var(--shadow); }
 button.dr-tidy:hover { background: var(--panel-2); }
-button.dr-notice-action { margin-left: 10px; padding: 2px 10px; font-size: 12.5px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: 6px; }
+button.dr-notice-action { flex: none; padding: 2px 10px; font-size: 12.5px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: 6px; }
