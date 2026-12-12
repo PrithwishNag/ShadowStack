@@ -9,6 +9,7 @@ import {
   SERVICE_BLURB,
   connectionKind,
   defaultConfig,
+  isCompute,
   validate,
   type Architecture,
   type Chaos,
@@ -39,6 +40,8 @@ import { createWorkerRunner } from "./sim/workerRunner";
 import { FlowEdgeView, ServiceIcon, ServiceNodeView, type FlowRFEdge, type ServiceRFNode } from "./canvas";
 import { Inspector } from "./Inspector";
 import { decodeShare, encodeShare, isShared, type Shared } from "./share";
+import { useHistory } from "./history";
+import { ConfirmDialog, type ConfirmRequest } from "./ConfirmDialog";
 
 const STORAGE_KEY = "shadowstack.state.v1";
 const THEME_KEY = "shadowstack.theme";
@@ -67,6 +70,11 @@ const COMING_SOON = ["Route 53", "CloudFront", "VPC and subnets", "AppSync", "MS
 const nodeTypes = { service: ServiceNodeView };
 const edgeTypes = { flow: FlowEdgeView };
 /** Margins when fitting the diagram to the screen (React Flow 13 reads a plain number as pixels). The top leaves room for the Tidy up button. */
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const KEY = IS_MAC
+  ? { undo: "⌘Z", redo: "⇧⌘Z", copy: "⌘C", paste: "⌘V", duplicate: "⌘D", del: "⌫" }
+  : { undo: "Ctrl+Z", redo: "Ctrl+Y", copy: "Ctrl+C", paste: "Ctrl+V", duplicate: "Ctrl+D", del: "Del" };
+
 const FIT = { padding: { top: "72px", right: "48px", bottom: "48px", left: "48px" } } as const;
 const HOT_MS = 260;
 const SPEEDS = [0.5, 1, 2, 3, 5, 10, 30, 100];
@@ -331,6 +339,79 @@ export default function App() {
     setSelectedId((s) => (s === id ? null : s));
   }
 
+  // ---- "are you sure?" before deleting services ------------------------------------
+  const [confirmReq, setConfirmReq] = useState<(ConfirmRequest & { resolve: (ok: boolean) => void }) | null>(null);
+  const archRef = useRef(arch);
+  archRef.current = arch;
+  const askDelete = useCallback((ids: string[]): Promise<boolean> => {
+    const a = archRef.current;
+    const ns = a.nodes.filter((n) => ids.includes(n.id));
+    if (!ns.length) return Promise.resolve(true);
+    const links = a.edges.filter((e) => ids.includes(e.source) || ids.includes(e.target)).length;
+    const one = ns.length === 1;
+    const what = one ? `${SERVICE_META[ns[0].type].label} "${ns[0].name}"` : `${ns.length} services`;
+    const code = ns.some((n) => isCompute(n.type)) ? " and handler code" : "";
+    const linkText = links ? ` ${links === 1 ? "1 connection is" : `${links} connections are`} removed too.` : "";
+    return new Promise((resolve) =>
+      setConfirmReq((cur) => {
+        if (cur) {
+          resolve(false); // one question at a time
+          return cur;
+        }
+        return { title: `Delete ${what}?`, body: `${one ? "Its" : "Their"} settings${code} go with ${one ? "it" : "them"}.${linkText} You can undo this with ${KEY.undo}.`, confirmLabel: "Delete", resolve };
+      }),
+    );
+  }, []);
+  const closeConfirm = useCallback(
+    (ok: boolean) => {
+      confirmReq?.resolve(ok);
+      setConfirmReq(null);
+    },
+    [confirmReq],
+  );
+  // Delete key and the connection × both come through here; connections are undoable, so only services ask.
+  const onBeforeDelete = useCallback(async ({ nodes }: { nodes: ServiceRFNode[]; edges: FlowRFEdge[] }) => (nodes.length ? askDelete(nodes.map((n) => n.id)) : true), [askDelete]);
+  function deleteService(id: string) {
+    void askDelete([id]).then((ok) => ok && removeNode(id));
+  }
+
+  // ---- copy, paste, duplicate ---------------------------------------------------------
+  const clipboard = useRef<{ node: ServiceNode; pastes: number } | null>(null);
+  function copySelected() {
+    const n = arch.nodes.find((x) => x.id === selectedId);
+    if (!n) return false;
+    clipboard.current = { node: structuredClone(n), pastes: 0 };
+    setNotice({ kind: "info", text: `Copied "${n.name}". Paste it with ${KEY.paste}.` });
+    return true;
+  }
+  /** Adds a copy of `src` next to it, with a new id and a unique name; settings and code come along, connections don't. */
+  function placeCopy(src: ServiceNode, step: number) {
+    const id = `${src.type}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+    setArch((a) => {
+      const base = src.name.replace(/-copy(-\d+)?$/, "");
+      let name = `${base}-copy`;
+      for (let k = 2; a.nodes.some((n) => n.name === name); k++) name = `${base}-copy-${k}`;
+      const p = src.position ?? { x: 0, y: 0 };
+      const node: ServiceNode = { ...structuredClone(src), id, name, position: { x: p.x + 56 * step, y: p.y + 56 * step } };
+      return { ...a, nodes: [...a.nodes, node] };
+    });
+    setSelectedId(id);
+    setTab("service");
+  }
+  function pasteCopied() {
+    const c = clipboard.current;
+    if (!c) return false;
+    c.pastes += 1;
+    placeCopy(c.node, c.pastes);
+    return true;
+  }
+  function duplicateSelected() {
+    const n = arch.nodes.find((x) => x.id === selectedId);
+    if (!n) return false;
+    placeCopy(n, 1);
+    return true;
+  }
+
   function addNode(type: ServiceType) {
     const center = flow.screenToFlowPosition({
       x: window.innerWidth / 2 - 220,
@@ -483,6 +564,52 @@ export default function App() {
     moveTo(after, fit);
     setNotice({ kind: "info", text: "Tidied up the diagram.", action: { label: "Undo", run: () => moveTo(before, fit) } });
   }
+
+  // ---- undo / redo ------------------------------------------------------------------
+  const snapshot = useMemo(() => ({ arch, injection, chaos, tests, drill }), [arch, injection, chaos, tests, drill]);
+  function applySnapshot(s: typeof snapshot) {
+    const shape = (a: Architecture) => a.nodes.map((n) => n.id).sort().join() + "|" + a.edges.map((e) => e.id).sort().join();
+    if (shape(s.arch) !== shape(archRef.current)) {
+      // Services or connections changed: the last run no longer matches the diagram.
+      stopPlayback();
+      setEvents([]);
+      setSuiteResults({});
+      setSuiteFp("");
+    }
+    setArch(s.arch);
+    setInjection(s.injection);
+    setChaos(s.chaos);
+    setTests(s.tests);
+    setDrill(s.drill);
+    const ids = new Set(s.arch.nodes.map((n) => n.id));
+    if (selectedId && !ids.has(selectedId)) {
+      setSelectedId(null);
+      setTab((t) => (t === "service" ? "run" : t));
+    }
+  }
+  const undoStack = useHistory(snapshot, applySnapshot);
+  const shortcuts = useRef({ undo: undoStack.undo, redo: undoStack.redo, copySelected, pasteCopied, duplicateSelected, deleteService, selectedId });
+  shortcuts.current = { undo: undoStack.undo, redo: undoStack.redo, copySelected, pasteCopied, duplicateSelected, deleteService, selectedId };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest("input, textarea, select, [contenteditable='true'], .dr-modal-backdrop")) return; // text fields keep their own undo, copy and paste
+      const k = e.key.toLowerCase();
+      const sc = shortcuts.current;
+      let done = false;
+      if (k === "z") done = e.shiftKey ? sc.redo() : sc.undo() || true;
+      else if (k === "y" && !e.shiftKey) done = sc.redo() || true;
+      else if (k === "c" && !e.shiftKey) {
+        if (window.getSelection()?.toString()) return; // copying text from a log or panel
+        done = sc.copySelected();
+      } else if (k === "v" && !e.shiftKey) done = sc.pasteCopied();
+      else if (k === "d" && !e.shiftKey) done = sc.duplicateSelected() || true; // never the browser's bookmark dialog
+      if (done) e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // ---- AI folder (MCP server) -------------------------------------------------------
   const shared = useMemo<Shared>(() => ({ v: 1, arch, injection, chaos, tests }), [arch, injection, chaos, tests]);
@@ -907,6 +1034,19 @@ export default function App() {
             ]}
           />
           <Menu
+            label="Edit"
+            items={[
+              { label: "Undo", shortcut: KEY.undo, disabled: !undoStack.canUndo, onClick: undoStack.undo },
+              { label: "Redo", shortcut: KEY.redo, disabled: !undoStack.canRedo, onClick: undoStack.redo },
+              "separator",
+              { label: "Copy service", shortcut: KEY.copy, disabled: !selected, onClick: copySelected },
+              { label: "Paste service", shortcut: KEY.paste, disabled: !clipboard.current, onClick: pasteCopied },
+              { label: "Duplicate service", shortcut: KEY.duplicate, disabled: !selected, onClick: duplicateSelected },
+              "separator",
+              { label: "Delete service…", shortcut: KEY.del, disabled: !selected, onClick: () => selected && deleteService(selected.id) },
+            ]}
+          />
+          <Menu
             label="Templates"
             items={[
               { label: "Blank diagram", onClick: newDiagram },
@@ -1053,6 +1193,7 @@ export default function App() {
             forceColorMode={theme}
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={["Backspace", "Delete"]}
+            onBeforeDelete={onBeforeDelete}
           >
             <Background variant={BackgroundVariant.Cross} gap={28} size={7} color={colors.grid} />
             <Controls showInteractive={false} />
@@ -1126,7 +1267,7 @@ export default function App() {
                   nodes: a.nodes.map((x) => (x.id === n.id ? n : x)),
                 }))
               }
-              onDelete={() => removeNode(selected.id)}
+              onDelete={() => deleteService(selected.id)}
               targets={arch.edges
                 .filter((e) => e.source === selected.id)
                 .map((e) => arch.nodes.find((n) => n.id === e.target)!)
@@ -1463,6 +1604,7 @@ export default function App() {
           </select>
         </footer>
       ) : null}
+      {confirmReq ? <ConfirmDialog req={confirmReq} onClose={closeConfirm} /> : null}
     </div>
   );
 }

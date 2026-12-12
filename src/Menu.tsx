@@ -1,11 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 
-export type MenuItem =
-  | { label: string; onClick: () => void; disabled?: boolean; hint?: string; checked?: boolean }
-  | { heading: string }
-  | "separator";
+export type MenuItem = { label: string; onClick: () => void; disabled?: boolean; hint?: string; checked?: boolean; shortcut?: string } | { heading: string } | "separator";
 
-/** A desktop-style menu-bar dropdown (File, Templates, View). */
+/** A desktop-style menu-bar dropdown (File, Edit, Templates, View). */
 export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -50,6 +47,7 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
               >
                 <span className="dr-menu-check">{it.checked ? "✓" : ""}</span>
                 <span className="dr-grow">{it.label}</span>
+                {it.shortcut ? <kbd className="dr-menu-shortcut">{it.shortcut}</kbd> : null}
               </button>
             ),
           )}
