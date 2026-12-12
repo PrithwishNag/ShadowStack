@@ -1,0 +1,136 @@
+<h1><img src="docs/logo.svg" alt="ShadowStack" height="56"></h1>
+
+**Draw an AWS architecture. Send data into it. Watch it flow.**
+
+Architecture diagrams are pictures. ShadowStack's are runnable. Connect an SQS queue to a Lambda to an S3 bucket, drop a message on the queue, and watch it move: the Lambda's input event, its logs and return value, and the object that lands in the bucket.
+
+It's built for the behaviour that bites in production:
+
+- **At-least-once delivery.** Turn on duplicate deliveries and watch 5 payments become 7 charges. Then make the handler idempotent with a conditional write and watch it drop back to 5.
+- **Retries and DLQs.** A poison message is received, fails, becomes visible again after the visibility timeout, and moves to the dead-letter queue after `maxReceiveCount` attempts.
+- **Lost events.** Async invocations (S3, SNS) retry twice, then the event is discarded unless you handle it.
+- **Throttling.** Cap concurrency and watch the backlog and retries build up.
+
+Everything runs **in your browser**. There's no AWS account, no backend and no API key, and nothing is deployed.
+
+## Quick start
+
+```bash
+npm install
+npm run dev        # http://127.0.0.1:5174
+# or the production build (with the full security policy):
+npm run build && npm run preview   # http://127.0.0.1:4174
+```
+
+Pick a starting point from **Templates**, click **Send & run**, then click any service to inspect it. **File** has new/import/export, share links and the AI folder; **View** has the light and dark themes, auto-arrange and fit to screen. The palette's **More** button adds EventBridge and lists the services that aren't simulated yet.
+
+## Test suite
+
+**Test it → Run all tests** runs 6 failure scenarios against *your* diagram and test input and scores how many it survives:
+
+| Test | What it does | Fails when |
+|---|---|---|
+| Happy path | your input, no faults | the run never settles (loop, endless retries) or loses data |
+| Duplicate deliveries | half of all SQS/SNS/S3 deliveries arrive twice | side effects (S3 objects, DynamoDB items, messages sent) exceed the clean run |
+| Poison message | one corrupt message among the normal ones | it retries forever (no DLQ), is silently dropped, or takes good messages with it |
+| Flaky dependency | 20% of Lambda calls fail, 10% time out | anything is lost silently or retries repeat side effects |
+| Slow dependency | every Lambda runs 8× slower | slow processing causes double processing (visibility timeout) or loss |
+| Traffic spike | 10× the input at once, 3 concurrent Lambdas | API callers get 429s, or work is lost or stuck |
+
+### Custom tests
+
+Custom tests sit at the top of the **Test it** tab. Write one with **New test** (pick faults under *When* and checks under *Then*), or let your AI assistant add one through the MCP tool `add_test` (`list_tests` / `remove_test` list and delete them). Either can edit them afterwards. Tests are saved with the diagram, so share links and exports include them. A custom test is declarative, with no code:
+
+- **Setup:** input overrides (target, payload, count, interval), chaos percentages, and **faults** on named services: a Lambda that fails, times out or runs N× slower, or an S3/DynamoDB/SQS/SNS/EventBridge service that is unavailable. Each fault can be limited to a time window, a percentage of calls, or payloads containing some text.
+- **Checks:** what must be true afterwards, e.g. `items in invoices == number of inputs`, `lost == 0`, `api_responses with status 5xx == 0`. The metrics are objects, items, messages_left, dlq, invocations, failures, api_responses, lost, published and rejected_writes.
+
+A test also fails if the run never settles. The score counts custom and built-in tests together.
+
+Each result says what broke, where, and how to fix it. **Run this one** reruns a single test; **Watch it** replays that test's run on the canvas. The AI can run the same suite through the MCP tool `run_tests`.
+
+## Drills
+
+The **Test it** tab also has 7 drills, each a small architecture with a classic production bug: duplicate deliveries, a visibility timeout shorter than the Lambda, one bad record failing a whole batch, a poison message with no DLQ, a traffic spike on a synchronous API, async events silently dropped, and an S3 trigger that writes to its own bucket. Run it, watch it break, read why, click **Apply fix**, run it again.
+
+## Cost estimate
+
+Every run ends with a monthly cost estimate: the run's requests, invocations, GB-seconds, writes and reads, scaled to the inputs per day you pick, with a per-service breakdown. Prices are approximate us-east-1 on-demand list prices without the free tier, storage or data transfer; check the AWS pricing pages before relying on a number.
+
+## Export for docs
+
+**File → Export → Replay as animated GIF** records the run (packets moving, counters updating) as a GIF you can drop into a wiki page, doc, README or post. **Diagram as SVG** saves a crisp static diagram. Both are rendered in the browser; nothing is uploaded.
+
+## Let an AI build it (MCP)
+
+ShadowStack ships an MCP server, so an AI assistant can build, edit and run the diagram while you watch.
+
+```bash
+npm run build          # also builds dist-mcp/dryrun-mcp.mjs
+claude mcp add dryrun -- node "$PWD/dist-mcp/dryrun-mcp.mjs"   # or add it to any MCP client
+```
+
+Then open ShadowStack in Chrome or Edge, click **File → Connect AI folder** and choose `~/Dryrun` (set `DRYRUN_WORKSPACE` to use another folder). Ask your assistant something like *"build an order pipeline with a DLQ, turn on 50% duplicate deliveries, run it and fix whatever breaks"*.
+
+Tools: `get_guide`, `get_architecture`, `list_examples`, `load_example`, `new_architecture`, `add_service`, `update_service`, `remove_service`, `connect`, `disconnect`, `set_test_input`, `set_chaos`, `run`, `run_tests`, `add_test`, `list_tests`, `remove_test`.
+
+How it stays safe: the server talks over stdio (no network port) and never runs Lambda code. It writes the architecture to the workspace folder; the app redraws it, runs the simulation in its browser sandbox and writes back a report (service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items, cost). The page keeps `connect-src 'none'`.
+
+## Services
+
+| Service | Simulated behaviour |
+|---|---|
+| **API Gateway** | Proxy integration to Lambda: waits for `{ statusCode, body }`, returns 502 on error, 504 on timeout, 429 when throttled. Integration to SQS/SNS: fire-and-forget, returns the MessageId. |
+| **SQS** | Standard queue. Batch size, visibility timeout, `maxReceiveCount`, and a redrive to a DLQ (connect a queue to another queue). Partial batch responses (`batchItemFailures`) are supported. |
+| **Lambda** | Runs **your real JavaScript handler**. Timeout, reserved concurrency and simulated run time are configurable. Async invokes retry twice, then the event is dropped. |
+| **S3** | Object store with event notifications to Lambda (connect bucket → Lambda). |
+| **DynamoDB** | Table with a partition key. `put` supports `ifNotExists` (a conditional write that throws `ConditionalCheckFailedException`). |
+| **SNS** | Fan-out: every subscribed queue or Lambda gets its own copy. |
+| **EventBridge** | A bus with one rule per target (Lambda, SQS, SNS). Rules use event patterns: exact values, nested fields, `prefix`, `suffix`, `anything-but`, `numeric`, `exists` and `equals-ignore-case`; `{}` matches everything. Events that match no rule are counted; a non-JSON event is rejected (`MalformedDetail`). Lambda targets are async invokes, so failed events are dropped after 2 retries unless a queue sits in between. |
+
+To remove a connection, click it and press the red × on its label (or Delete).
+
+**Connections are permissions.** A Lambda can only call the services it's connected to. Anything else throws `AccessDenied`, the way a missing IAM policy would.
+
+## Writing handlers
+
+```js
+export async function handler(event, ctx) {
+  for (const record of event.Records) {
+    const order = JSON.parse(record.body);
+    await ctx.s3.put(`invoices/${order.orderId}.json`, order);
+  }
+}
+```
+
+| `ctx` call | |
+|---|---|
+| `ctx.s3.put(key, body, { bucket? })` / `ctx.s3.get(key, { bucket? })` | |
+| `ctx.dynamo.put(item, { table?, ifNotExists? })` / `ctx.dynamo.get(key, { table? })` | |
+| `ctx.sqs.send(body, { queue? })` | |
+| `ctx.sns.publish(message, { topic? })` | |
+| `ctx.events.put({ source, "detail-type", detail }, { bus? })` | |
+
+The name option is only needed when the Lambda is connected to more than one service of that type. Events have the same shape as real AWS events (`Records[].body`, `Records[].s3.object.key`, `event.body` for API Gateway, and so on), so handlers port over with small changes.
+
+## How it works
+
+- **Discrete-event simulation** (`src/sim/engine.ts`). Every action is a task on a virtual clock. A whole run, including retries 30 seconds apart, is computed in milliseconds and then **played back** at a watchable pace. The timeline slider rewinds to any moment.
+- **Deterministic chaos.** Duplicates, failures and timeouts come from a seeded random generator, so the same seed gives the same run. Separate streams keep chaos decisions stable when timing changes.
+- **Sandboxed handlers** (`src/sim/workerRunner.ts`). Each Lambda runs in its own Web Worker created from a blob. Workers have no DOM access. The page's Content Security Policy, which blob workers inherit, blocks **all network access** (`connect-src 'none'`), `eval`, and loading remote scripts. A handler that hangs is killed after 3 seconds. Code from a shared link therefore can't send your data anywhere.
+- **Share links** put the entire architecture (compressed) in the URL fragment. The fragment is never sent to a server.
+
+## What's not simulated
+
+IAM policies beyond "is it connected", VPCs and networking, exact AWS latencies and limits, FIFO queues, DynamoDB streams, Step Functions, Kinesis, SES, ECS, Cognito, CloudWatch alarms and ElastiCache (yet). Retry delays for async invocations are compressed from minutes to seconds so you can watch them.
+
+## Tests
+
+```bash
+npm test   # engine, EventBridge, drills (broken → fixed), cost, suite and custom-test tests
+```
+
+*Not affiliated with or endorsed by Amazon Web Services. AWS service names are used descriptively.*
+
+## License
+
+MIT

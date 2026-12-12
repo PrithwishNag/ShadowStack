@@ -1,0 +1,35 @@
+{
+  "name": "dryrun",
+  "version": "0.1.0",
+  "description": "Draw an AWS architecture, send data into it, and watch it flow. Runs entirely in your browser.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build && vite build -c vite.mcp.config.ts",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build:mcp": "vite build -c vite.mcp.config.ts"
+  },
+  "devDependencies": {
+    "@dagrejs/dagre": "^3.1.5",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "@xyflow/react": "^13.1.0",
+    "gifenc": "^1.0.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2",
+    "zod": "^4.6.7"
+  },
+  "bin": {
+    "dryrun-mcp": "dist-mcp/dryrun-mcp.mjs"
+  }
+}

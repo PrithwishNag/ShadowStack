@@ -1,0 +1,513 @@
+/**
+ * Dryrun MCP server (stdio). Lets an AI assistant build, edit and run a Dryrun
+ * architecture. It never executes Lambda code itself: edits go to a local
+ * workspace folder, the Dryrun app (connected to the same folder) redraws them
+ * live, runs the simulation in its browser sandbox and writes the report back.
+ *
+ * No network listener: the transport is stdin/stdout.
+ */
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import {
+  DEFAULT_LAMBDA,
+  DEFAULT_SQS,
+  KIND_LABEL,
+  NO_CHAOS,
+  SERVICE_META,
+  SERVICE_TYPES,
+  CHECK_METRICS,
+  CHECK_OPS,
+  FAULT_KINDS,
+  connectionKind,
+  defaultConfig,
+  validate,
+  type Architecture,
+  type CustomTest,
+  type ServiceNode,
+} from "../src/model";
+import { SUITE } from "../src/suite";
+import { describeCheck, describeFault, testProblems } from "../src/customTests";
+import { patternError } from "../src/sim/eventPattern";
+import { TEMPLATES, templateChaos } from "../src/templates";
+import { DRILLS } from "../src/drills";
+import { ARCH_FILE, HEARTBEAT_FILE, HEARTBEAT_MS, REQUEST_FILE, RESULT_FILE, type RunResult, type WorkspaceState } from "../src/workspace";
+import { isShared } from "../src/share";
+
+const DIR = resolve(process.env.DRYRUN_WORKSPACE || join(homedir(), "Dryrun"));
+mkdirSync(DIR, { recursive: true });
+
+// ---- workspace file ----------------------------------------------------------------
+
+const blank = (name = "Untitled architecture"): WorkspaceState => ({
+  v: 1,
+  arch: { name, nodes: [], edges: [] },
+  injection: { nodeId: "", payload: '{ "id": "{{i}}" }', count: 3, intervalMs: 300 },
+  chaos: { ...NO_CHAOS },
+  tests: [],
+  updatedBy: "mcp",
+  updatedAt: new Date().toISOString(),
+});
+
+function readState(): WorkspaceState {
+  const p = join(DIR, ARCH_FILE);
+  if (!existsSync(p)) return blank();
+  try {
+    const d = JSON.parse(readFileSync(p, "utf8"));
+    if (isShared(d)) return { ...blank(), ...d, chaos: { ...NO_CHAOS, ...d.chaos } };
+  } catch {
+    /* fall through */
+  }
+  throw new Error(`${p} is not a valid Dryrun file. Fix or delete it.`);
+}
+
+function writeJson(file: string, data: unknown) {
+  const p = join(DIR, file);
+  const tmp = `${p}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2));
+  renameSync(tmp, p); // atomic: the app never sees a half-written file
+}
+
+function writeState(s: WorkspaceState) {
+  writeJson(ARCH_FILE, { ...s, updatedBy: "mcp", updatedAt: new Date().toISOString() });
+}
+
+// ---- helpers -----------------------------------------------------------------------
+
+const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "svc";
+
+function find(arch: Architecture, name: string): ServiceNode {
+  const n = arch.nodes.find((x) => x.name === name) ?? arch.nodes.find((x) => x.name.toLowerCase() === name.toLowerCase());
+  if (!n) throw new Error(`No service named "${name}". Services: ${arch.nodes.map((x) => x.name).join(", ") || "(none)"}.`);
+  return n;
+}
+
+function describe(s: WorkspaceState) {
+  const byId = new Map(s.arch.nodes.map((n) => [n.id, n]));
+  return {
+    name: s.arch.name,
+    services: s.arch.nodes.map((n) => ({
+      name: n.name,
+      type: n.type,
+      ...(n.config.sqs ? { sqs: n.config.sqs } : {}),
+      ...(n.config.dynamodb ? { dynamodb: n.config.dynamodb } : {}),
+      ...(n.config.lambda ? { lambda: n.config.lambda } : {}),
+      ...(n.config.eventbridge ? { rules: Object.fromEntries(Object.entries(n.config.eventbridge.rules).map(([id, p]) => [byId.get(id)?.name ?? id, p || "{} (all events)"])) } : {}),
+    })),
+    connections: s.arch.edges.map((e) => {
+      const a = byId.get(e.source);
+      const b = byId.get(e.target);
+      const kind = a && b ? connectionKind(a.type, b.type) : undefined;
+      return `${a?.name ?? e.source} → ${b?.name ?? e.target} (${kind ? KIND_LABEL[kind] : "invalid"})`;
+    }),
+    testInput: { ...s.injection, target: byId.get(s.injection.nodeId)?.name ?? "(not set)" },
+    chaos: s.chaos,
+    customTests: (s.tests ?? []).map((t) => t.id),
+    problems: validate(s.arch),
+  };
+}
+
+const text = (data: unknown) => ({ content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }] });
+const fail = (message: string) => ({ content: [{ type: "text" as const, text: message }], isError: true });
+
+/** Read-modify-write the workspace, then report the change and any problems. */
+function mutate(change: string, fn: (s: WorkspaceState) => void) {
+  try {
+    const s = readState();
+    fn(s);
+    writeState(s);
+    const problems = validate(s.arch);
+    return text({ ok: true, change, problems, services: s.arch.nodes.map((n) => `${n.name} (${n.type})`) });
+  } catch (err) {
+    return fail((err as Error).message);
+  }
+}
+
+// ---- server ------------------------------------------------------------------------
+
+const GUIDE = `Dryrun simulates a small AWS serverless architecture in the user's browser and animates data flowing through it.
+
+Services: ${SERVICE_TYPES.map((t) => `${t} (${SERVICE_META[t].label})`).join(", ")}.
+
+Connections (from → to: meaning):
+- apigw → lambda: synchronous proxy integration; the handler returns { statusCode, body }.
+- apigw → sqs / sns: the API puts the request body on the queue/topic and returns 200.
+- sqs → lambda: event source mapping (batchSize, visibilityTimeoutSec, maxReceiveCount). Only one Lambda per queue.
+- sqs → sqs: dead-letter queue (redrive after maxReceiveCount receives). At most one DLQ per queue.
+- sns → sqs / lambda: subscription (fan-out; each subscriber gets a copy).
+- s3 → lambda: event notification on every object write.
+- eventbridge → lambda / sqs / sns: a rule. Its event pattern is set per target with update_service { eventbridge: { rules: { "<target name>": "<pattern JSON>" } } }; an empty pattern matches every event. Supported pattern features: exact values in arrays, nested objects, prefix, suffix, anything-but, numeric, exists, equals-ignore-case.
+- apigw → eventbridge: the API puts the request body on the bus.
+- lambda → s3 / dynamodb / sqs / sns / eventbridge: grants access. A handler can only call services it's connected to (AccessDenied otherwise).
+
+Lambda handlers are JavaScript ES modules: export async function handler(event, ctx) { ... }
+ctx API (await every call):
+- ctx.s3.put(key, body, { bucket? }) / ctx.s3.get(key, { bucket? }) → string body, throws NoSuchKey
+- ctx.dynamo.put(item, { table?, ifNotExists? }) (item must include the table's partition key; ifNotExists throws ConditionalCheckFailedException if the key exists) / ctx.dynamo.get(key, { table? }) → item or null
+- ctx.sqs.send(body, { queue? }) / ctx.sns.publish(message, { topic? }) / ctx.events.put({ source, "detail-type", detail }, { bus? })
+- ctx.awsRequestId, ctx.functionName. console.log is captured. No network, no require/import of packages.
+Pass the bucket/table/queue/topic name only when the Lambda is connected to more than one of that type.
+Event shapes match AWS: SQS { Records: [{ messageId, body, attributes }] } (return { batchItemFailures: [{ itemIdentifier: messageId }] } for partial failures); SNS { Records: [{ Sns: { Message } }] }; S3 { Records: [{ s3: { bucket: { name }, object: { key } } }] }; API { body, httpMethod, path }.
+SNS → SQS delivery is raw: the queue message body is the published message. EventBridge targets get the full event envelope { id, source, "detail-type", time, detail } (an SQS target gets it as the message body). Test input sent to a bus can be an envelope ({ source, "detail-type", detail }) or any JSON (used as detail).
+
+Testing:
+- run_tests runs the built-in resilience suite (${SUITE.map((t) => t.title.toLowerCase()).join(", ")}) plus every custom test saved with the diagram.
+- add_test saves a custom test: optional input overrides, chaos, faults and checks. The user sees it at the top of the Test it tab.
+  Faults: { service, kind: ${FAULT_KINDS.join(" | ")}, fromMs?, toMs?, pct?, match?, factor? }. Lambda: error / timeout / slow. S3, DynamoDB, SQS, SNS, EventBridge: unavailable (SDK calls to it throw ServiceUnavailable). match = only when the event or request JSON contains that text.
+  Checks: { metric: ${CHECK_METRICS.join(" | ")}, service?, keyPrefix?, status? ("2xx", "4xx", "5xx", "429"), op: ${CHECK_OPS.join(" ")}, value: number | "inputs" }. By default the run must also settle (mustSettle: false to allow endless retries).
+
+Test input: set_test_input picks the entry service (apigw, sqs, sns, s3 or lambda) and a payload template where {{i}} is the message number and {{uuid}} a random id.
+Chaos: duplicatePct (at-least-once duplicates), errorPct / timeoutPct (Lambda failures), concurrencyCap, seed (same seed = same run).
+
+Workflow: build or edit the architecture, set the test input, then call run. Call run_tests to check resilience (duplicates, poison message, flaky and slow dependencies, traffic spike) and fix what fails. The run happens in the user's open Dryrun tab (connected to the workspace folder) and returns a report: per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items and a cost estimate. Use it to find and fix bugs, then run again.`;
+
+const server = new McpServer(
+  { name: "dryrun", version: "0.1.0" },
+  {
+    instructions: `Build and test AWS serverless architectures in Dryrun, a browser simulator. Call get_guide first for the connection rules, the Lambda ctx API and event shapes. Workspace folder: ${DIR}`,
+  },
+);
+
+server.registerTool("get_guide", { title: "How Dryrun works", description: "Connection rules, the Lambda handler ctx API, event shapes and the build → run → fix workflow. Read this before building.", annotations: { readOnlyHint: true } }, async () => text(GUIDE));
+
+server.registerTool(
+  "get_architecture",
+  { title: "Get the architecture", description: "The current services (with config and Lambda code), connections, test input, chaos settings and validation problems.", annotations: { readOnlyHint: true } },
+  async () => {
+    try {
+      return text(describe(readState()));
+    } catch (err) {
+      return fail((err as Error).message);
+    }
+  },
+);
+
+server.registerTool(
+  "list_examples",
+  { title: "List templates and drills", description: "Ready-made templates, and drills (architectures with a classic production bug and a known fix).", annotations: { readOnlyHint: true } },
+  async () =>
+    text({
+      templates: TEMPLATES.map((t) => ({ id: t.id, title: t.title, about: t.blurb })),
+      drills: DRILLS.map((d) => ({ id: d.id, title: d.title, symptom: d.symptom, watch: d.watch })),
+    }),
+);
+
+server.registerTool(
+  "load_example",
+  { title: "Load a template or drill", description: "Replace the current architecture with a template or drill from list_examples.", inputSchema: { id: z.string() } },
+  async ({ id }) => {
+    const t = TEMPLATES.find((x) => x.id === id);
+    const d = DRILLS.find((x) => x.id === id);
+    if (!t && !d) return fail(`Unknown id "${id}". Call list_examples.`);
+    return mutate(`loaded ${t ? "template" : "drill"} ${id}`, (s) => {
+      if (t) Object.assign(s, { arch: structuredClone(t.arch), injection: { ...t.injection }, chaos: templateChaos(t), tests: [] });
+      else if (d) Object.assign(s, { arch: structuredClone(d.arch), injection: { ...d.injection }, chaos: { ...NO_CHAOS, ...d.chaos }, tests: [] });
+    });
+  },
+);
+
+server.registerTool(
+  "new_architecture",
+  { title: "Start a new architecture", description: "Clear everything and start an empty architecture with this name.", inputSchema: { name: z.string().min(1) }, annotations: { destructiveHint: true } },
+  async ({ name }) => mutate(`new architecture "${name}"`, (s) => Object.assign(s, blank(name))),
+);
+
+const lambdaShape = z
+  .object({
+    code: z.string().optional().describe("ES module source exporting async function handler(event, ctx)"),
+    timeoutSec: z.number().min(1).max(900).optional(),
+    concurrency: z.number().int().min(1).max(1000).optional().describe("Reserved concurrency"),
+    durationMs: z.number().min(1).max(60000).optional().describe("Simulated run time per invocation"),
+    memoryMb: z.number().min(128).max(10240).optional().describe("Only affects the cost estimate"),
+  })
+  .optional();
+const sqsShape = z
+  .object({ batchSize: z.number().int().min(1).max(10000).optional(), visibilityTimeoutSec: z.number().min(0).max(43200).optional(), maxReceiveCount: z.number().int().min(1).max(1000).optional() })
+  .optional();
+const dynamoShape = z.object({ partitionKey: z.string().min(1) }).optional();
+const busShape = z
+  .object({ rules: z.record(z.string(), z.string()).describe('Event pattern JSON per target service name, e.g. { "billing": "{ \\"detail-type\\": [\\"OrderPlaced\\"] }" }. Use "{}" for all events.') })
+  .optional();
+
+function applyConfig(n: ServiceNode, cfg: { lambda?: z.infer<typeof lambdaShape>; sqs?: z.infer<typeof sqsShape>; dynamodb?: z.infer<typeof dynamoShape>; eventbridge?: z.infer<typeof busShape> }, arch?: Architecture) {
+  if (cfg.lambda && n.type !== "lambda") throw new Error(`${n.name} is not a Lambda.`);
+  if (cfg.sqs && n.type !== "sqs") throw new Error(`${n.name} is not an SQS queue.`);
+  if (cfg.dynamodb && n.type !== "dynamodb") throw new Error(`${n.name} is not a DynamoDB table.`);
+  const strip = <T extends object>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
+  if (cfg.lambda) n.config.lambda = { ...DEFAULT_LAMBDA, ...n.config.lambda, ...strip(cfg.lambda) };
+  if (cfg.sqs) n.config.sqs = { ...DEFAULT_SQS, ...n.config.sqs, ...strip(cfg.sqs) };
+  if (cfg.dynamodb) n.config.dynamodb = { ...cfg.dynamodb };
+  if (cfg.eventbridge) {
+    if (n.type !== "eventbridge") throw new Error(`${n.name} is not an EventBridge bus.`);
+    const rules = { ...(n.config.eventbridge?.rules ?? {}) };
+    for (const [targetName, pattern] of Object.entries(cfg.eventbridge.rules)) {
+      const target = arch?.nodes.find((x) => x.name === targetName);
+      if (!target) throw new Error(`No service named "${targetName}" for a rule on ${n.name}.`);
+      const err = patternError(pattern);
+      if (err) throw new Error(`Rule for ${targetName}: ${err}`);
+      rules[target.id] = pattern;
+    }
+    n.config.eventbridge = { rules };
+  }
+}
+
+server.registerTool(
+  "add_service",
+  {
+    title: "Add a service",
+    description: "Add a service. Names must be unique. For a Lambda pass lambda.code; for a table pass dynamodb.partitionKey.",
+    inputSchema: { type: z.enum(SERVICE_TYPES), name: z.string().min(1), lambda: lambdaShape, sqs: sqsShape, dynamodb: dynamoShape, eventbridge: busShape },
+  },
+  async ({ type, name, lambda, sqs, dynamodb, eventbridge }) =>
+    mutate(`added ${type} ${name}`, (s) => {
+      if (s.arch.nodes.some((n) => n.name === name)) throw new Error(`A service named "${name}" already exists.`);
+      let id = slug(name);
+      while (s.arch.nodes.some((n) => n.id === id)) id += "-x";
+      const n: ServiceNode = { id, type, name, config: defaultConfig(type) };
+      s.arch.nodes.push(n);
+      applyConfig(n, { lambda, sqs, dynamodb, eventbridge }, s.arch);
+      if (!s.injection.nodeId && SERVICE_META[type].injectable) s.injection.nodeId = id;
+    }),
+);
+
+server.registerTool(
+  "update_service",
+  {
+    title: "Update a service",
+    description: "Change a service's settings or Lambda code, or rename it. Only the fields you pass change.",
+    inputSchema: { name: z.string(), rename: z.string().min(1).optional(), lambda: lambdaShape, sqs: sqsShape, dynamodb: dynamoShape, eventbridge: busShape },
+  },
+  async ({ name, rename, lambda, sqs, dynamodb, eventbridge }) =>
+    mutate(`updated ${name}`, (s) => {
+      const n = find(s.arch, name);
+      if (rename && rename !== n.name) {
+        if (s.arch.nodes.some((x) => x.name === rename)) throw new Error(`A service named "${rename}" already exists.`);
+        n.name = rename;
+      }
+      applyConfig(n, { lambda, sqs, dynamodb, eventbridge }, s.arch);
+    }),
+);
+
+server.registerTool(
+  "remove_service",
+  { title: "Remove a service", description: "Delete a service and its connections.", inputSchema: { name: z.string() }, annotations: { destructiveHint: true } },
+  async ({ name }) =>
+    mutate(`removed ${name}`, (s) => {
+      const n = find(s.arch, name);
+      s.arch.nodes = s.arch.nodes.filter((x) => x.id !== n.id);
+      s.arch.edges = s.arch.edges.filter((e) => e.source !== n.id && e.target !== n.id);
+      for (const b of s.arch.nodes) if (b.config.eventbridge) delete b.config.eventbridge.rules[n.id];
+      if (s.injection.nodeId === n.id) s.injection.nodeId = "";
+    }),
+);
+
+server.registerTool(
+  "connect",
+  { title: "Connect two services", description: "Draw a connection from → to. See get_guide for which connections are allowed and what they mean.", inputSchema: { from: z.string(), to: z.string() } },
+  async ({ from, to }) =>
+    mutate(`connected ${from} → ${to}`, (s) => {
+      const a = find(s.arch, from);
+      const b = find(s.arch, to);
+      const kind = connectionKind(a.type, b.type);
+      if (!kind || a.id === b.id) {
+        const allowed = SERVICE_TYPES.filter((t) => connectionKind(a.type, t));
+        throw new Error(`${SERVICE_META[a.type].label} can't connect to ${SERVICE_META[b.type].label}. ${a.type} can connect to: ${allowed.join(", ") || "nothing"}.`);
+      }
+      if (!s.arch.edges.some((e) => e.source === a.id && e.target === b.id)) s.arch.edges.push({ id: `${a.id}->${b.id}`, source: a.id, target: b.id });
+    }),
+);
+
+server.registerTool(
+  "disconnect",
+  { title: "Remove a connection", description: "Remove the connection from → to.", inputSchema: { from: z.string(), to: z.string() } },
+  async ({ from, to }) =>
+    mutate(`disconnected ${from} → ${to}`, (s) => {
+      const a = find(s.arch, from);
+      const b = find(s.arch, to);
+      const before = s.arch.edges.length;
+      s.arch.edges = s.arch.edges.filter((e) => !(e.source === a.id && e.target === b.id));
+      if (s.arch.edges.length === before) throw new Error(`There is no connection ${from} → ${to}.`);
+    }),
+);
+
+server.registerTool(
+  "set_test_input",
+  {
+    title: "Set the test input",
+    description: "Where test data enters and what it looks like. {{i}} in the payload is the message number (1, 2, …), {{uuid}} a random id.",
+    inputSchema: {
+      target: z.string().describe("Name of an apigw, sqs, sns, s3 or lambda service"),
+      payload: z.string().describe("Message / request body / object body template, usually JSON"),
+      count: z.number().int().min(1).max(200).optional(),
+      intervalMs: z.number().min(0).max(60000).optional(),
+      key: z.string().optional().describe("S3 object key template, for an s3 target"),
+    },
+  },
+  async ({ target, payload, count, intervalMs, key }) =>
+    mutate(`test input → ${target}`, (s) => {
+      const n = find(s.arch, target);
+      if (!SERVICE_META[n.type].injectable) throw new Error(`Test data can't be sent to ${SERVICE_META[n.type].label}.`);
+      s.injection = { ...s.injection, nodeId: n.id, payload, ...(count !== undefined ? { count } : {}), ...(intervalMs !== undefined ? { intervalMs } : {}), ...(key !== undefined ? { key } : {}) };
+    }),
+);
+
+server.registerTool(
+  "set_chaos",
+  {
+    title: "Set chaos",
+    description: "Inject production failure modes. Percentages are 0-100.",
+    inputSchema: {
+      duplicatePct: z.number().min(0).max(100).optional(),
+      errorPct: z.number().min(0).max(100).optional(),
+      timeoutPct: z.number().min(0).max(100).optional(),
+      concurrencyCap: z.number().int().min(0).max(1000).optional().describe("0 = off"),
+      seed: z.number().int().optional(),
+    },
+  },
+  async (args) =>
+    mutate("chaos updated", (s) => {
+      for (const [k, v] of Object.entries(args)) if (v !== undefined) (s.chaos as unknown as Record<string, number>)[k] = v;
+    }),
+);
+
+server.registerTool(
+  "run",
+  {
+    title: "Run the simulation",
+    description:
+      "Send the test input through the architecture in the user's Dryrun tab and return a report (per-service summaries, failures with logs, API responses, lost events, S3 objects, DynamoDB items, cost). The user watches it animate. Requires the Dryrun app to be open and connected to the workspace folder.",
+    inputSchema: { timeoutSec: z.number().min(5).max(180).optional() },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ timeoutSec = 60 }) => request("run", timeoutSec, (r) => r.report),
+);
+
+/** Ask the connected app to run, and wait for its answer. */
+async function request(kind: "run" | "tests", timeoutSec: number, pick: (r: RunResult) => unknown, only?: string) {
+  try {
+    const s = readState();
+    const problems = validate(s.arch);
+    if (problems.length) return fail(`Fix these first: ${problems.join(" ")}`);
+    if (!s.arch.nodes.some((n) => n.id === s.injection.nodeId)) return fail("Set the test input first (set_test_input).");
+  } catch (err) {
+    return fail((err as Error).message);
+  }
+  const hb = join(DIR, HEARTBEAT_FILE);
+  if (!existsSync(hb) || Date.now() - statSync(hb).mtimeMs > HEARTBEAT_MS * 4)
+    return fail(`The Dryrun app isn't connected. Ask the user to open Dryrun, click "Connect AI folder" and choose ${DIR}.`);
+
+  const id = randomUUID();
+  writeJson(REQUEST_FILE, { id, at: new Date().toISOString(), kind, ...(only ? { only } : {}) });
+  const deadline = Date.now() + timeoutSec * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 250));
+    try {
+      const r = JSON.parse(readFileSync(join(DIR, RESULT_FILE), "utf8")) as RunResult;
+      if (r.id !== id) continue;
+      if (r.error) return fail(`The run failed: ${r.error}`);
+      return text(pick(r) ?? "No result.");
+    } catch {
+      /* not written yet */
+    }
+  }
+  return fail(`No result after ${timeoutSec}s. Is the Dryrun tab still open and connected to ${DIR}?`);
+}
+
+server.registerTool(
+  "run_tests",
+  {
+    title: "Run the resilience test suite",
+    description:
+      "Run the custom tests saved with the diagram plus 6 generic failure scenarios against the architecture in the user's Dryrun tab: happy path, duplicate deliveries, a poison message, a flaky dependency, a slow dependency and a traffic spike. Returns a score and, for each failing test, findings and fix hints. Use it to harden the design: fix, then run again.",
+    inputSchema: {
+      only: z.string().optional().describe('Run just one test: a built-in id (baseline, duplicates, poison, flaky, slow, spike) or a custom test id'),
+      timeoutSec: z.number().min(10).max(300).optional(),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ only, timeoutSec = 180 }) => request("tests", timeoutSec, (r) => r.tests, only),
+);
+
+const faultShape = z.object({
+  service: z.string(),
+  kind: z.enum(FAULT_KINDS),
+  fromMs: z.number().min(0).optional(),
+  toMs: z.number().min(0).optional(),
+  pct: z.number().min(0).max(100).optional(),
+  match: z.string().optional(),
+  factor: z.number().min(1).max(100).optional(),
+});
+const checkShape = z.object({
+  metric: z.enum(CHECK_METRICS),
+  service: z.string().optional(),
+  keyPrefix: z.string().optional(),
+  status: z.string().optional(),
+  op: z.enum(CHECK_OPS),
+  value: z.union([z.number(), z.literal("inputs")]),
+});
+
+server.registerTool(
+  "add_test",
+  {
+    title: "Add a custom test",
+    description:
+      "Save a custom test with the diagram (replaces a test with the same id). It appears at the top of the user's Test it tab and runs with run_tests. Describe the scenario with input overrides, chaos and faults, and say what must be true afterwards with checks. See get_guide for faults and checks.",
+    inputSchema: {
+      id: z.string().regex(/^[a-z0-9-]+$/).describe("kebab-case id"),
+      title: z.string().min(1),
+      description: z.string().optional(),
+      input: z.object({ target: z.string().optional(), payload: z.string().optional(), count: z.number().int().min(1).max(200).optional(), intervalMs: z.number().min(0).optional(), key: z.string().optional() }).optional(),
+      chaos: z.object({ duplicatePct: z.number().min(0).max(100).optional(), errorPct: z.number().min(0).max(100).optional(), timeoutPct: z.number().min(0).max(100).optional(), concurrencyCap: z.number().int().min(0).optional() }).optional(),
+      faults: z.array(faultShape).optional(),
+      checks: z.array(checkShape).min(1),
+      mustSettle: z.boolean().optional(),
+    },
+  },
+  async (args) =>
+    mutate(`saved test ${args.id}`, (s) => {
+      const t: CustomTest = { ...args, createdBy: "ai" };
+      const problems = testProblems(s.arch, t);
+      if (problems.length) throw new Error(`The test doesn't fit this diagram: ${problems.join(" ")}`);
+      s.tests = [...(s.tests ?? []).filter((x) => x.id !== t.id), t];
+    }),
+);
+
+server.registerTool(
+  "list_tests",
+  { title: "List tests", description: "The built-in resilience tests and the custom tests saved with the diagram.", annotations: { readOnlyHint: true } },
+  async () => {
+    try {
+      const s = readState();
+      return text({
+        builtIn: SUITE.map((t) => ({ id: t.id, title: t.title, what: t.what })),
+        custom: (s.tests ?? []).map((t) => ({
+          id: t.id,
+          title: t.title,
+          description: t.description,
+          faults: (t.faults ?? []).map(describeFault),
+          checks: t.checks.map(describeCheck),
+          problems: testProblems(s.arch, t),
+        })),
+      });
+    } catch (err) {
+      return fail((err as Error).message);
+    }
+  },
+);
+
+server.registerTool(
+  "remove_test",
+  { title: "Remove a custom test", description: "Delete a custom test by id.", inputSchema: { id: z.string() }, annotations: { destructiveHint: true } },
+  async ({ id }) =>
+    mutate(`removed test ${id}`, (s) => {
+      if (!(s.tests ?? []).some((t) => t.id === id)) throw new Error(`No custom test "${id}".`);
+      s.tests = (s.tests ?? []).filter((t) => t.id !== id);
+    }),
+);
+
+await server.connect(new StdioServerTransport());
+console.error(`dryrun MCP server ready; workspace ${DIR}`);
